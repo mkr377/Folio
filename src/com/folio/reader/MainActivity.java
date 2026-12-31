@@ -443,19 +443,31 @@ public class MainActivity extends Activity {
         return fsId;
     }
 
-    private byte[] fetchBaiduRangeSliceOnce(String startUrl, long start, long end, int[] outCode) {
-        int expectedLen = (int) (end - start + 1);
+    private int streamBaiduRangeSegment(
+            String startUrl,
+            long startPos,
+            long endPos,
+            final RandomAccessFile sharedRaf,
+            final Object writeLock,
+            final long[] segCursors,
+            final int segIdx,
+            final AtomicLong downloaded,
+            final long totalSize,
+            final AtomicInteger lastPct,
+            final AtomicLong lastEmitMs,
+            final String safeId
+    ) {
         HttpURLConnection c = null;
+        int code = 0;
         try {
             String cur = startUrl;
-            int code = 0;
             for (int hop = 0; hop < 6; hop++) {
                 c = (HttpURLConnection) new URL(cur).openConnection();
                 c.setConnectTimeout(15000);
                 c.setReadTimeout(60000);
                 c.setInstanceFollowRedirects(false);
                 c.setRequestProperty("User-Agent", BAIDU_PAN_UA);
-                c.setRequestProperty("Range", "bytes=" + start + "-" + end);
+                c.setRequestProperty("Range", "bytes=" + startPos + "-" + endPos);
                 code = c.getResponseCode();
                 if (code >= 300 && code < 400) {
                     String loc = c.getHeaderField("Location");
@@ -467,25 +479,40 @@ public class MainActivity extends Activity {
                 }
                 break;
             }
-            if (outCode != null && outCode.length > 0) outCode[0] = code;
-            if (c != null && (code == 206 || (code == 200 && start == 0))) {
-                ByteArrayOutputStream bos = new ByteArrayOutputStream(expectedLen);
+            if (c != null && (code == 206 || (code == 200 && startPos == 0))) {
                 try (InputStream is = c.getInputStream()) {
                     byte[] buf = new byte[32768];
                     int n;
-                    while ((n = is.read(buf)) != -1 && bos.size() < expectedLen) {
-                        int take = Math.min(n, expectedLen - bos.size());
-                        bos.write(buf, 0, take);
+                    while ((n = is.read(buf)) != -1) {
+                        int take;
+                        long writePos;
+                        long doneNow;
+                        synchronized (writeLock) {
+                            writePos = segCursors[segIdx];
+                            long remain = endPos - writePos + 1;
+                            if (remain <= 0) break;
+                            take = (int) Math.min(n, remain);
+                            sharedRaf.seek(writePos);
+                            sharedRaf.write(buf, 0, take);
+                            segCursors[segIdx] = writePos + take;
+                            doneNow = downloaded.addAndGet(take);
+                        }
+                        int pct = (int) Math.min(99, (doneNow * 100L) / totalSize);
+                        long now = System.currentTimeMillis();
+                        if (pct != lastPct.get() && (now - lastEmitMs.get() >= 80L || pct == 99)) {
+                            lastPct.set(pct);
+                            lastEmitMs.set(now);
+                            notifyDownloadProgress(safeId, pct);
+                        }
+                        if (writePos + take > endPos) break;
                     }
                 }
-                byte[] arr = bos.toByteArray();
-                if (arr.length == expectedLen) return arr;
             }
         } catch (Exception ignored) {
         } finally {
             if (c != null) c.disconnect();
         }
-        return null;
+        return code;
     }
 
     private String probeBaiduDirectUrl(String initialUrl, long[] outTotalSize) {
@@ -534,18 +561,27 @@ public class MainActivity extends Activity {
         final long totalSize = sizeBox[0];
         if (probedUrl == null || totalSize < 256L * 1024L) return false;
 
-        long chunkSize = Math.max(256L * 1024L, Math.min(512L * 1024L, (totalSize + 3L) / 4L));
-        final List<long[]> ranges = new ArrayList<>();
+        // 整书仅切 2~3 个大段（20MB 全程仅发 3 次 Range 请求，避免高频切片风控），流式写盘 + 字节级断点续传
+        int segCount = (int) Math.min(3L, Math.max(2L, totalSize / (512L * 1024L)));
+        long segSize = (totalSize + segCount - 1L) / segCount;
+        final List<long[]> segBounds = new ArrayList<>();
         for (long off = 0; off < totalSize; ) {
-            long end = Math.min(totalSize - 1, off + chunkSize - 1);
-            ranges.add(new long[]{off, end});
+            long end = Math.min(totalSize - 1, off + segSize - 1);
+            segBounds.add(new long[]{off, end});
             off = end + 1;
         }
-        int workers = Math.min(4, ranges.size());
-        if (workers < 2) return false;
+        final int actualSegs = segBounds.size();
+        if (actualSegs < 2) return false;
+
+        final long[] segCursors = new long[actualSegs];
+        final long[] segEnds = new long[actualSegs];
+        for (int i = 0; i < actualSegs; i++) {
+            segCursors[i] = segBounds.get(i)[0];
+            segEnds[i] = segBounds.get(i)[1];
+        }
 
         RandomAccessFile raf = null;
-        ExecutorService pool = Executors.newFixedThreadPool(workers);
+        ExecutorService pool = Executors.newFixedThreadPool(actualSegs);
         try {
             raf = new RandomAccessFile(tmp, "rw");
             raf.setLength(totalSize);
@@ -555,13 +591,12 @@ public class MainActivity extends Activity {
             final String[] activeUrlBox = new String[]{probedUrl};
             final String[] activeDlinkBox = new String[]{initialUrl};
             final long[] lastRefreshBox = new long[]{0L};
-            final boolean[] completed = new boolean[ranges.size()];
-            final AtomicInteger nextIdx = new AtomicInteger(0);
             final AtomicLong downloaded = new AtomicLong(0);
             final AtomicInteger lastPct = new AtomicInteger(-1);
+            final AtomicLong lastEmitMs = new AtomicLong(0);
             final AtomicInteger throttleHits = new AtomicInteger(0);
             final AtomicBoolean stopParallel = new AtomicBoolean(false);
-            final CountDownLatch latch = new CountDownLatch(workers);
+            final CountDownLatch latch = new CountDownLatch(actualSegs);
 
             final Runnable refreshDirect = () -> {
                 long now = System.currentTimeMillis();
@@ -595,46 +630,44 @@ public class MainActivity extends Activity {
                 }
             };
 
-            // 阶段 1：4 并发下载（遇到限流/单节点失败保留已下进度，平滑退出并发进入单连接补洞）
-            for (int w = 0; w < workers; w++) {
+            // 阶段 1：4 段并发长流写盘（任何字节断流均从当前游标无缝续传，限流时平滑降级为阶段 2 单连接续传）
+            for (int seg = 0; seg < actualSegs; seg++) {
+                final int segIdx = seg;
                 pool.execute(() -> {
                     try {
-                        int[] codeBox = new int[1];
-                        while (!stopParallel.get()) {
-                            int idx = nextIdx.getAndIncrement();
-                            if (idx >= ranges.size()) break;
-                            long[] r = ranges.get(idx);
-                            byte[] data = null;
-                            for (int attempt = 0; attempt < 3; attempt++) {
-                                if (attempt > 0) {
-                                    try { Thread.sleep(700L * attempt); } catch (InterruptedException ignored) {}
-                                }
-                                if (attempt == 2) refreshDirect.run();
-                                String u;
-                                synchronized (urlLock) { u = activeUrlBox[0]; }
-                                codeBox[0] = 0;
-                                data = fetchBaiduRangeSliceOnce(u, r[0], r[1], codeBox);
-                                if (data != null) break;
-                                if (codeBox[0] == 403 || codeBox[0] == 429 || codeBox[0] == 503) {
+                        int consecutiveStalls = 0;
+                        for (int attempt = 0; attempt < 5; attempt++) {
+                            long beforePos;
+                            synchronized (writeLock) { beforePos = segCursors[segIdx]; }
+                            if (beforePos > segEnds[segIdx] || stopParallel.get()) return;
+
+                            if (attempt > 0) {
+                                try { Thread.sleep(Math.min(3000L, 800L * attempt)); } catch (InterruptedException ignored) {}
+                                if (attempt >= 2) refreshDirect.run();
+                            }
+                            String u;
+                            synchronized (urlLock) { u = activeUrlBox[0]; }
+                            int code = streamBaiduRangeSegment(
+                                    u, beforePos, segEnds[segIdx], sharedRaf, writeLock,
+                                    segCursors, segIdx, downloaded, totalSize, lastPct, lastEmitMs, safeId
+                            );
+
+                            long afterPos;
+                            synchronized (writeLock) { afterPos = segCursors[segIdx]; }
+                            if (afterPos > segEnds[segIdx]) return;
+
+                            if (afterPos > beforePos) {
+                                consecutiveStalls = 0;
+                            } else {
+                                consecutiveStalls++;
+                                if (code == 403 || code == 429 || code == 503) {
                                     refreshDirect.run();
                                 }
-                            }
-                            if (data == null) {
-                                if (throttleHits.incrementAndGet() >= 2) {
-                                    stopParallel.set(true);
-                                }
-                                continue;
-                            }
-                            synchronized (writeLock) {
-                                sharedRaf.seek(r[0]);
-                                sharedRaf.write(data);
-                                if (!completed[idx]) {
-                                    completed[idx] = true;
-                                    long done = downloaded.addAndGet(data.length);
-                                    int pct = (int) Math.min(99, (done * 100L) / totalSize);
-                                    if (lastPct.getAndSet(pct) != pct) {
-                                        notifyDownloadProgress(safeId, pct);
+                                if (code == 403 || code == 429 || consecutiveStalls >= 2) {
+                                    if (throttleHits.incrementAndGet() >= 2) {
+                                        stopParallel.set(true);
                                     }
+                                    return;
                                 }
                             }
                         }
@@ -647,46 +680,41 @@ public class MainActivity extends Activity {
             }
             latch.await();
 
-            // 阶段 2：单连接断点补洞（只拉缺失分片，进度续接不回 0%）
-            List<Integer> missing = new ArrayList<>();
-            for (int i = 0; i < ranges.size(); i++) {
-                if (!completed[i]) missing.add(i);
+            // 阶段 2：单连接字节级断点续传补完剩余区段（绝不清空已下内容、进度绝不回 0%）
+            boolean hasRemaining = false;
+            for (int i = 0; i < actualSegs; i++) {
+                if (segCursors[i] <= segEnds[i]) { hasRemaining = true; break; }
             }
-            if (!missing.isEmpty()) {
+            if (hasRemaining) {
                 synchronized (urlLock) { lastRefreshBox[0] = 0L; }
                 refreshDirect.run();
-                int[] codeBox = new int[1];
-                for (int idx : missing) {
-                    long[] r = ranges.get(idx);
-                    byte[] data = null;
-                    for (int attempt = 0; attempt < 6; attempt++) {
-                        if (attempt > 0) {
-                            try { Thread.sleep(Math.min(4000L, 900L * attempt)); } catch (InterruptedException ignored) {}
-                        }
-                        if (attempt == 2 || attempt == 4) {
-                            synchronized (urlLock) { lastRefreshBox[0] = 0L; }
-                            refreshDirect.run();
-                        }
+                for (int segIdx = 0; segIdx < actualSegs; segIdx++) {
+                    int stallCount = 0;
+                    while (segCursors[segIdx] <= segEnds[segIdx]) {
+                        long beforePos = segCursors[segIdx];
                         String u;
                         synchronized (urlLock) { u = activeUrlBox[0]; }
-                        data = fetchBaiduRangeSliceOnce(u, r[0], r[1], codeBox);
-                        if (data != null) break;
-                    }
-                    if (data == null) {
-                        raf.close();
-                        raf = null;
-                        tmp.delete();
-                        return false;
-                    }
-                    synchronized (writeLock) {
-                        sharedRaf.seek(r[0]);
-                        sharedRaf.write(data);
-                        if (!completed[idx]) {
-                            completed[idx] = true;
-                            long done = downloaded.addAndGet(data.length);
-                            int pct = (int) Math.min(99, (done * 100L) / totalSize);
-                            if (lastPct.getAndSet(pct) != pct) {
-                                notifyDownloadProgress(safeId, pct);
+                        int code = streamBaiduRangeSegment(
+                                u, beforePos, segEnds[segIdx], sharedRaf, writeLock,
+                                segCursors, segIdx, downloaded, totalSize, lastPct, lastEmitMs, safeId
+                        );
+                        if (segCursors[segIdx] > segEnds[segIdx]) break;
+                        if (segCursors[segIdx] > beforePos) {
+                            stallCount = 0;
+                            try { Thread.sleep(400L); } catch (InterruptedException ignored) {}
+                        } else {
+                            stallCount++;
+                            Log.d("FolioBaidu", "rescue stall seg=" + segIdx + " pos=" + beforePos + "/" + segEnds[segIdx] + " code=" + code + " count=" + stallCount);
+                            if (stallCount >= 8) {
+                                raf.close();
+                                raf = null;
+                                tmp.delete();
+                                return false;
+                            }
+                            try { Thread.sleep(Math.min(5000L, 1000L * stallCount)); } catch (InterruptedException ignored) {}
+                            if (stallCount >= 2 || code == 403 || code == 429) {
+                                synchronized (urlLock) { lastRefreshBox[0] = 0L; }
+                                refreshDirect.run();
                             }
                         }
                     }

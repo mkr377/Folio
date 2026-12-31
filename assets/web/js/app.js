@@ -29,6 +29,8 @@
   let currentSourceId = "douban_zh";
   let currentDoubanBoard = "bestseller";
   let discoverInitialized = false;
+  const downloadingCloudIds = new Set();
+  const downloadingDiscoverIds = new Set();
 
   function isLegacySampleBook(b) {
     return !!(b && (b.isSample || b.id === "sample_renjian"));
@@ -125,8 +127,9 @@
     });
     let changed = false;
     const next = list.map((b) => {
-      if (!b || b.isSample) return b;
-      if (b.status === "downloading" || b.status === "cloud_downloading") return b;
+      if (!b || isLegacySampleBook(b)) return b;
+      if (b.status === "downloading" && downloadingDiscoverIds.has(b.id)) return b;
+      if (b.status === "cloud_downloading" && downloadingCloudIds.has(b.id)) return b;
       const loc = localMap.get(b.id) || localMap.get(safeBookId(b.id));
       if (loc) {
         const fmt = loc.format || b.format || "epub";
@@ -278,11 +281,11 @@
           return;
         }
         const latest = getBooks().find((x) => x.id === meta.id) || meta;
-        if (latest.status === "downloading") {
+        if (latest.status === "downloading" || downloadingDiscoverIds.has(latest.id)) {
           toast("正在后台无感下载，请稍候…");
           return;
         }
-        if (latest.status === "cloud_downloading") {
+        if (latest.status === "cloud_downloading" || downloadingCloudIds.has(latest.id)) {
           toast("正在从百度网盘下载，请稍候…");
           return;
         }
@@ -310,6 +313,11 @@
       return;
     }
     const bookId = meta.id;
+    if (downloadingCloudIds.has(bookId)) {
+      toast(`《${meta.title}》正在从百度网盘下载中，请稍候…`);
+      return;
+    }
+    downloadingCloudIds.add(bookId);
     saveBooks(
       getBooks().map((b) =>
         b.id === bookId ? Object.assign({}, b, { status: "cloud_downloading", errorMsg: "" }) : b
@@ -348,6 +356,8 @@
       );
       renderShelf();
       toast("网盘下载失败：" + ((e && e.message) || e));
+    } finally {
+      downloadingCloudIds.delete(bookId);
     }
   }
 
@@ -416,11 +426,14 @@
             (f) => f && (f.id === latest.id || safeBookId(f.id) === safeBookId(latest.id))
           )
         : null;
+    const isDownloadingNow = downloadingCloudIds.has(latest.id) || downloadingDiscoverIds.has(latest.id);
     const hasLocalFile = !latest.isSample && (!!latest.url || !!diskMatch);
     const hasCloudBackup = !latest.isSample && !!latest.cloudPath;
     const isCloud = !hasLocalFile && hasCloudBackup;
     const fmtLabel = (latest.format || (String(latest.url || (diskMatch && diskMatch.url) || "").endsWith(".mobi") ? "mobi" : "epub")).toUpperCase();
-    const cloudLabel = latest.isSample
+    const cloudLabel = isDownloadingNow
+      ? "正在下载中（请勿重复触发）"
+      : latest.isSample
       ? "内置示例书"
       : isCloud
       ? "仅在百度网盘（点击下载到本地）"
@@ -428,9 +441,9 @@
       ? "已备份到百度网盘（本机已下载）"
       : "仅存本机（尚未备份到网盘）";
     const baiduConnected = window.FolioBaidu.isConnected();
-    const canManualBackup = hasLocalFile && baiduConnected && !hasCloudBackup;
-    const canClearCache = hasLocalFile && hasCloudBackup;
-    const canBackupAndClear = hasLocalFile && !hasCloudBackup && baiduConnected;
+    const canManualBackup = hasLocalFile && baiduConnected && !hasCloudBackup && !isDownloadingNow;
+    const canClearCache = hasLocalFile && hasCloudBackup && !isDownloadingNow;
+    const canBackupAndClear = hasLocalFile && !hasCloudBackup && baiduConnected && !isDownloadingNow;
 
     const clearLocalAndKeepShell = (cloudPathOverride) => {
       deleteLocalBook(latest.id);
@@ -455,7 +468,7 @@
       latest.title,
       `<div class="modal-tip">作者：${escapeHtml(latest.author || "佚名")}<br/>格式：${fmtLabel} · 进度：${latest.progress || 0}%<br/>云端状态：${cloudLabel}</div>
        <div class="btn-row">
-         <button id="bm-read" class="btn-block primary">${isCloud ? "从网盘下载并阅读" : "打开阅读"}</button>
+         <button id="bm-read" class="btn-block primary">${isDownloadingNow ? "正在下载中…" : isCloud ? "从网盘下载并阅读" : "打开阅读"}</button>
          <button id="bm-del" class="btn-block danger">移出书架</button>
        </div>
        ${canManualBackup ? `<div class="btn-row"><button id="bm-backup" class="btn-block">备份到百度网盘</button></div>` : ""}
@@ -464,6 +477,10 @@
     );
     $("bm-read").onclick = () => {
       closeModal();
+      if (isDownloadingNow) {
+        toast("正在下载中，请稍候…");
+        return;
+      }
       if (isCloud) downloadCloudBookAndOpen(latest);
       else window.FolioReader.openBook(latest);
     };
@@ -537,7 +554,7 @@
 
   async function silentAddAndDownload(item, onStateChange) {
     const existing = findShelfBook(item);
-    if (existing && existing.status === "downloading") {
+    if (existing && (existing.status === "downloading" || downloadingDiscoverIds.has(existing.id))) {
       toast("正在后台下载中，请稍候…");
       return;
     }
@@ -548,6 +565,11 @@
     }
 
     const bookId = existing ? existing.id : "dbdl_" + Date.now() + "_" + Math.floor(Math.random() * 1000);
+    if (downloadingDiscoverIds.has(bookId)) {
+      toast("正在后台下载中，请稍候…");
+      return;
+    }
+    downloadingDiscoverIds.add(bookId);
     const books = getBooks();
     const entry = {
       id: bookId,
@@ -625,6 +647,8 @@
       } else {
         toast("《" + item.title + "》后台直下未命中，请在书架选择内置网页下载");
       }
+    } finally {
+      downloadingDiscoverIds.delete(bookId);
     }
   }
 
@@ -1410,11 +1434,26 @@
       if (!rb || !rb.id || isLegacySampleBook(rb) || seen.has(rb.id)) return;
       seen.add(rb.id);
       const lb = localById.get(rb.id);
+      const isActivelyDownloading =
+        (lb && (lb.status === "downloading" || lb.status === "cloud_downloading")) ||
+        downloadingCloudIds.has(rb.id) ||
+        downloadingDiscoverIds.has(rb.id);
+      const dlStatus = downloadingCloudIds.has(rb.id)
+        ? "cloud_downloading"
+        : downloadingDiscoverIds.has(rb.id)
+        ? "downloading"
+        : lb && lb.status;
       combined.push(
         Object.assign({}, rb, {
           url: lb && lb.url ? lb.url : "",
           cover: (lb && lb.cover) || rb.cover || "",
-          status: lb && lb.url ? "ready" : rb.cloudPath ? "cloud" : (lb && lb.status) || "ready",
+          status: isActivelyDownloading
+            ? dlStatus
+            : lb && lb.url
+            ? "ready"
+            : rb.cloudPath
+            ? "cloud"
+            : (lb && lb.status) || "ready",
           errorMsg: "",
         })
       );

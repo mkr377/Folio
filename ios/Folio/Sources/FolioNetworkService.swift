@@ -716,51 +716,6 @@ final class FolioNetworkService {
         return nil
     }
 
-    private func fetchRangeSliceOnce(session: URLSession, startUrl: URL, start: Int64, end: Int64) -> (data: Data?, status: Int) {
-        let expectedLen = Int(end - start + 1)
-        var currentUrl = startUrl
-        for _ in 0..<6 {
-            var req = URLRequest(url: currentUrl)
-            req.httpMethod = "GET"
-            req.timeoutInterval = 45
-            req.setValue(FolioConfig.baiduPanUA, forHTTPHeaderField: "User-Agent")
-            req.setValue("bytes=\(start)-\(end)", forHTTPHeaderField: "Range")
-
-            let sem = DispatchSemaphore(value: 0)
-            var outData: Data?
-            var outResp: HTTPURLResponse?
-            let task = session.dataTask(with: req) { data, resp, err in
-                if err == nil, let http = resp as? HTTPURLResponse {
-                    outResp = http
-                    outData = data
-                }
-                sem.signal()
-            }
-            task.resume()
-            if sem.wait(timeout: .now() + 90) == .timedOut {
-                task.cancel()
-                return (nil, 408)
-            }
-            guard let http = outResp else { return (nil, 0) }
-            let code = http.statusCode
-            if (300..<400).contains(code),
-               let loc = http.value(forHTTPHeaderField: "Location"), !loc.isEmpty,
-               let next = URL(string: loc, relativeTo: currentUrl)?.absoluteURL,
-               next.absoluteString != currentUrl.absoluteString {
-                currentUrl = next
-                continue
-            }
-            if code == 206, let d = outData, d.count == expectedLen {
-                return (d, 206)
-            }
-            if code == 200, start == 0, let d = outData, d.count >= expectedLen {
-                return (d.prefix(expectedLen), 200)
-            }
-            return (nil, code)
-        }
-        return (nil, 0)
-    }
-
     private func parallelRangeDownloadBaidu(
         primaryUrl: URL,
         fallbackUrlStr: String,
@@ -769,17 +724,20 @@ final class FolioNetworkService {
         refreshDlink: @escaping () -> String?,
         onProgress: @escaping (String, Int) -> Void
     ) -> URL? {
-        // 动态切片：每片 256KB ~ 512KB，最多 4 并发（大幅降低百度网盘大文件并发限流概率）
-        let idealChunk = max(Int64(256 * 1024), min(Int64(512 * 1024), (totalSize + 3) / 4))
-        var ranges: [(Int64, Int64)] = []
+        // 整书仅切 2~3 个大段（20MB 全程只发 3 次 HTTP Range 请求，避免高频小切片触发百度风控），每段流式写盘 + 字节级断点续传
+        let segCount = min(3, max(2, Int(totalSize / (512 * 1024))))
+        let segSize = (totalSize + Int64(segCount) - 1) / Int64(segCount)
+        var segCursors: [Int64] = []
+        var segEnds: [Int64] = []
         var off: Int64 = 0
         while off < totalSize {
-            let end = min(totalSize - 1, off + idealChunk - 1)
-            ranges.append((off, end))
+            let end = min(totalSize - 1, off + segSize - 1)
+            segCursors.append(off)
+            segEnds.append(end)
             off = end + 1
         }
-        let workerCount = min(4, ranges.count)
-        guard workerCount >= 2 else { return nil }
+        let actualSegs = segCursors.count
+        guard actualSegs >= 2 else { return nil }
 
         let tmp = FolioStorage.shared.booksDir.appendingPathComponent("\(safeId)_\(UUID().uuidString.prefix(6)).part")
         FileManager.default.createFile(atPath: tmp.path, contents: nil)
@@ -838,136 +796,142 @@ final class FolioNetworkService {
             return getActiveUrl()
         }
 
-        var completed = Array(repeating: false, count: ranges.count)
-        var nextIdx = 0
         var downloadedBytes: Int64 = 0
         var lastPct = -1
+        var lastEmitTs: TimeInterval = 0
         var throttleHits = 0
         var stopParallel = false
 
-        let writeSlice: (Int, Int64, Data) -> Bool = { idx, startOffset, slice in
-            var writeOk = false
+        let writeChunkAt: (Int, Data) -> Bool = { segIdx, chunk in
+            stateLock.lock()
+            let cur = segCursors[segIdx]
+            let end = segEnds[segIdx]
+            let remain = end - cur + 1
+            if remain <= 0 {
+                stateLock.unlock()
+                return true
+            }
+            let take = Int(min(Int64(chunk.count), remain))
+            segCursors[segIdx] = cur + Int64(take)
+            downloadedBytes += Int64(take)
+            let now = Date().timeIntervalSince1970
+            let pct = min(99, Int((downloadedBytes * 100) / totalSize))
+            let emit = (pct != lastPct) && (now - lastEmitTs >= 0.08 || pct == 99)
+            if emit {
+                lastPct = pct
+                lastEmitTs = now
+            }
+            stateLock.unlock()
+
+            let slice = (take == chunk.count) ? chunk : chunk.prefix(take)
+            var ok = false
             writeLock.lock()
             do {
-                try fh.seek(toFileOffset: UInt64(startOffset))
+                try fh.seek(toFileOffset: UInt64(cur))
                 try fh.write(contentsOf: slice)
-                writeOk = true
+                ok = true
             } catch {
-                writeOk = false
+                ok = false
             }
             writeLock.unlock()
-            if !writeOk { return false }
 
-            stateLock.lock()
-            if !completed[idx] {
-                completed[idx] = true
-                downloadedBytes += Int64(slice.count)
-            }
-            let pct = min(99, Int((downloadedBytes * 100) / totalSize))
-            let emit = pct != lastPct
-            if emit { lastPct = pct }
-            stateLock.unlock()
-            if emit {
+            if ok && emit {
                 onProgress(safeId, pct)
             }
-            return true
+            return ok
         }
 
-        // 阶段 1：4 并发拉取（单/多片失败绝不销毁已下内容，触发限流时平滑转入单连接补洞）
+        let streamSegmentRange: (Int, Bool) -> Int = { segIdx, isRescue in
+            stateLock.lock()
+            let startPos = segCursors[segIdx]
+            let endPos = segEnds[segIdx]
+            stateLock.unlock()
+            if startPos > endPos { return 206 }
+
+            let downloader = StreamingRangeSegmentDownloader(
+                start: startPos,
+                end: endPos,
+                onChunk: { chunk in writeChunkAt(segIdx, chunk) }
+            )
+            let url = getActiveUrl()
+            let code = downloader.execute(initialUrl: url, userAgent: FolioConfig.baiduPanUA)
+            if code == 403 || code == 429 || code == 503 {
+                _ = tryRefreshDirectUrl(code == 403 || isRescue)
+            }
+            return code
+        }
+
+        // 阶段 1：4 段并发长流下载（每段边下边写盘并推进字节游标，断流直接从当前字节续传）
         let group = DispatchGroup()
-        for _ in 0..<workerCount {
+        for segIdx in 0..<actualSegs {
             group.enter()
             DispatchQueue.global(qos: .userInitiated).async {
-                let cfg = URLSessionConfiguration.ephemeral
-                cfg.timeoutIntervalForRequest = 45
-                cfg.timeoutIntervalForResource = 3600
-                cfg.httpShouldSetCookies = false
-                let workerSession = URLSession(configuration: cfg, delegate: self.noRedirectDelegate, delegateQueue: nil)
-                defer {
-                    workerSession.finishTasksAndInvalidate()
-                    group.leave()
-                }
-
-                while true {
+                defer { group.leave() }
+                var consecutiveStalls = 0
+                for attempt in 0..<5 {
                     stateLock.lock()
-                    if stopParallel || nextIdx >= ranges.count {
-                        stateLock.unlock()
-                        return
-                    }
-                    let myIdx = nextIdx
-                    nextIdx += 1
+                    let done = segCursors[segIdx] > segEnds[segIdx]
+                    let halted = stopParallel
+                    let beforePos = segCursors[segIdx]
                     stateLock.unlock()
+                    if done || halted { return }
 
-                    let (s, e) = ranges[myIdx]
-                    var got: Data?
-                    for attempt in 0..<3 {
-                        if attempt > 0 {
-                            Thread.sleep(forTimeInterval: 0.7 * Double(attempt))
-                        }
-                        let target = (attempt == 2) ? tryRefreshDirectUrl(false) : getActiveUrl()
-                        let res = self.fetchRangeSliceOnce(session: workerSession, startUrl: target, start: s, end: e)
-                        if let d = res.data {
-                            got = d
-                            break
-                        }
-                        if res.status == 403 || res.status == 429 || res.status == 503 {
-                            _ = tryRefreshDirectUrl(res.status == 403)
-                        }
+                    if attempt > 0 {
+                        Thread.sleep(forTimeInterval: min(3.0, 0.8 * Double(attempt)))
+                        if attempt >= 2 { _ = tryRefreshDirectUrl(attempt >= 3) }
                     }
+                    let code = streamSegmentRange(segIdx, false)
 
-                    if let slice = got {
-                        if !writeSlice(myIdx, s, slice) {
+                    stateLock.lock()
+                    let afterPos = segCursors[segIdx]
+                    let finishedSeg = afterPos > segEnds[segIdx]
+                    stateLock.unlock()
+                    if finishedSeg { return }
+
+                    if afterPos > beforePos {
+                        // 本轮有实质字节进展，继续无缝断点续传
+                        consecutiveStalls = 0
+                    } else {
+                        consecutiveStalls += 1
+                        if code == 403 || code == 429 || consecutiveStalls >= 2 {
                             stateLock.lock()
-                            stopParallel = true
+                            throttleHits += 1
+                            if throttleHits >= 2 { stopParallel = true }
                             stateLock.unlock()
                             return
                         }
-                    } else {
-                        // 记录限流/失败次数，超过阈值暂停并发，保留已下载数据转单连接断点补洞
-                        stateLock.lock()
-                        throttleHits += 1
-                        if throttleHits >= 2 {
-                            stopParallel = true
-                        }
-                        stateLock.unlock()
                     }
                 }
             }
         }
         group.wait()
 
-        // 阶段 2：单连接断点补洞（只补未完成的缺失分片，绝不退回 0% 重下）
-        var missingIndices: [Int] = []
-        for i in 0..<ranges.count where !completed[i] {
-            missingIndices.append(i)
+        // 阶段 2：单连接字节级断点续传补完剩余区段（绝不清空已下字节、绝不回 0%）
+        var hasRemaining = false
+        for i in 0..<actualSegs {
+            if segCursors[i] <= segEnds[i] { hasRemaining = true; break }
         }
-        if !missingIndices.isEmpty {
-            let cfg = URLSessionConfiguration.ephemeral
-            cfg.timeoutIntervalForRequest = 45
-            cfg.timeoutIntervalForResource = 3600
-            cfg.httpShouldSetCookies = false
-            let rescueSession = URLSession(configuration: cfg, delegate: self.noRedirectDelegate, delegateQueue: nil)
-            defer { rescueSession.finishTasksAndInvalidate() }
-
+        if hasRemaining {
             _ = tryRefreshDirectUrl(true)
-            for idx in missingIndices {
-                let (s, e) = ranges[idx]
-                var got: Data?
-                for attempt in 0..<6 {
-                    if attempt > 0 {
-                        Thread.sleep(forTimeInterval: min(4.0, 0.9 * Double(attempt)))
+            for segIdx in 0..<actualSegs {
+                var stallCount = 0
+                while segCursors[segIdx] <= segEnds[segIdx] {
+                    let beforePos = segCursors[segIdx]
+                    let code = streamSegmentRange(segIdx, true)
+                    if segCursors[segIdx] > segEnds[segIdx] { break }
+                    if segCursors[segIdx] > beforePos {
+                        stallCount = 0
+                        Thread.sleep(forTimeInterval: 0.4)
+                    } else {
+                        stallCount += 1
+                        if stallCount >= 8 {
+                            try? fh.close()
+                            try? FileManager.default.removeItem(at: tmp)
+                            return nil
+                        }
+                        Thread.sleep(forTimeInterval: min(5.0, 1.0 * Double(stallCount)))
+                        _ = tryRefreshDirectUrl(stallCount >= 2 || code == 403 || code == 429)
                     }
-                    let target = (attempt == 2 || attempt == 4) ? tryRefreshDirectUrl(attempt >= 4) : getActiveUrl()
-                    let res = self.fetchRangeSliceOnce(session: rescueSession, startUrl: target, start: s, end: e)
-                    if let d = res.data {
-                        got = d
-                        break
-                    }
-                }
-                guard let slice = got, writeSlice(idx, s, slice) else {
-                    try? fh.close()
-                    try? FileManager.default.removeItem(at: tmp)
-                    return nil
                 }
             }
         }
@@ -1242,6 +1206,123 @@ private final class StreamDownloadTaskHelper: NSObject, URLSessionDataDelegate, 
         } else if result.error == nil, let tmp = tempURL {
             result.tempFileURL = tmp
         }
+        sem.signal()
+    }
+}
+
+// MARK: - Streaming Range Segment Downloader (Byte-Level Resumable + Activity Watchdog)
+
+private final class StreamingRangeSegmentDownloader: NSObject, URLSessionDataDelegate {
+    private let start: Int64
+    private let end: Int64
+    private let onChunk: (Data) -> Bool
+    private var sem = DispatchSemaphore(value: 0)
+    private let activityLock = NSLock()
+    private var lastActivityTime: TimeInterval = Date().timeIntervalSince1970
+    private var statusCode: Int = 0
+    private var redirectLocation: String?
+    private var writeFailed = false
+
+    init(start: Int64, end: Int64, onChunk: @escaping (Data) -> Bool) {
+        self.start = start
+        self.end = end
+        self.onChunk = onChunk
+    }
+
+    private func markActivity() {
+        activityLock.lock()
+        lastActivityTime = Date().timeIntervalSince1970
+        activityLock.unlock()
+    }
+
+    private func secondsSinceLastActivity() -> TimeInterval {
+        activityLock.lock()
+        let dt = Date().timeIntervalSince1970 - lastActivityTime
+        activityLock.unlock()
+        return dt
+    }
+
+    func execute(initialUrl: URL, userAgent: String) -> Int {
+        var currentUrl = initialUrl
+        for _ in 0..<6 {
+            sem = DispatchSemaphore(value: 0)
+            statusCode = 0
+            redirectLocation = nil
+            writeFailed = false
+
+            let cfg = URLSessionConfiguration.ephemeral
+            cfg.timeoutIntervalForRequest = 45
+            cfg.timeoutIntervalForResource = 3600
+            cfg.httpShouldSetCookies = false
+            let sess = URLSession(configuration: cfg, delegate: self, delegateQueue: nil)
+
+            var req = URLRequest(url: currentUrl)
+            req.httpMethod = "GET"
+            req.timeoutInterval = 45
+            req.setValue(userAgent, forHTTPHeaderField: "User-Agent")
+            req.setValue("bytes=\(start)-\(end)", forHTTPHeaderField: "Range")
+
+            let startTime = Date().timeIntervalSince1970
+            markActivity()
+            let task = sess.dataTask(with: req)
+            task.resume()
+            while sem.wait(timeout: .now() + 5) == .timedOut {
+                let idle = secondsSinceLastActivity()
+                let elapsed = Date().timeIntervalSince1970 - startTime
+                if idle > 60 || elapsed > 3600 {
+                    task.cancel()
+                    _ = sem.wait(timeout: .now() + 2)
+                    break
+                }
+            }
+            sess.finishTasksAndInvalidate()
+
+            if (300..<400).contains(statusCode),
+               let loc = redirectLocation, !loc.isEmpty,
+               let next = URL(string: loc, relativeTo: currentUrl)?.absoluteURL,
+               next.absoluteString != currentUrl.absoluteString {
+                currentUrl = next
+                continue
+            }
+            return statusCode
+        }
+        return statusCode
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+        statusCode = response.statusCode
+        redirectLocation = response.value(forHTTPHeaderField: "Location")
+        completionHandler(nil)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse, completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+        markActivity()
+        guard let http = response as? HTTPURLResponse else {
+            completionHandler(.cancel)
+            return
+        }
+        statusCode = http.statusCode
+        if (300..<400).contains(http.statusCode), let loc = http.value(forHTTPHeaderField: "Location") {
+            redirectLocation = loc
+            completionHandler(.cancel)
+            return
+        }
+        if http.statusCode == 206 || (http.statusCode == 200 && start == 0) {
+            completionHandler(.allow)
+        } else {
+            completionHandler(.cancel)
+        }
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        markActivity()
+        if !onChunk(data) {
+            writeFailed = true
+            dataTask.cancel()
+        }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
         sem.signal()
     }
 }
