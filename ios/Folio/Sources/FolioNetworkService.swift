@@ -12,6 +12,9 @@ final class FolioNetworkService {
     static let shared = FolioNetworkService()
 
     private let noRedirectDelegate = NoRedirectSessionDelegate()
+    private let dirCacheLock = NSLock()
+    private var baiduDirCache: [String: (ts: TimeInterval, map: [String: Int64])] = [:]
+
     private lazy var session: URLSession = {
         let cfg = URLSessionConfiguration.default
         cfg.timeoutIntervalForRequest = 15
@@ -634,6 +637,234 @@ final class FolioNetworkService {
         ]
     }
 
+    private func resolveBaiduFsId(dir: String, targetName: String, fullPath: String, safeId: String, encToken: String, forceRefresh: Bool) throws -> Int64 {
+        let now = Date().timeIntervalSince1970
+        if !forceRefresh {
+            dirCacheLock.lock()
+            let cached = baiduDirCache[dir]
+            dirCacheLock.unlock()
+            if let c = cached, now - c.ts < 60 {
+                if let fid = c.map[targetName] ?? c.map[fullPath] ?? c.map["\(safeId).epub"] ?? c.map["\(safeId).mobi"], fid != 0 {
+                    return fid
+                }
+            }
+        }
+
+        let listJson = try baiduGetJson(
+            urlStr: "https://pan.baidu.com/rest/2.0/xpan/file?method=list&dir=\(Self.urlEncode(dir))&limit=1000&access_token=\(encToken)"
+        )
+        if (listJson["errno"] as? Int) != 0 {
+            throw NSError(domain: "Baidu", code: -1, userInfo: [NSLocalizedDescriptionKey: Self.baiduErrMsg("查找网盘书籍", listJson)])
+        }
+        let list = (listJson["list"] as? [[String: Any]]) ?? []
+        var map: [String: Int64] = [:]
+        var fsId: Int64 = 0
+        for item in list {
+            let fid = (item["fs_id"] as? NSNumber)?.int64Value ?? 0
+            guard fid != 0 else { continue }
+            let fn = item["server_filename"] as? String ?? ""
+            let fp = item["path"] as? String ?? ""
+            if !fn.isEmpty { map[fn] = fid }
+            if !fp.isEmpty { map[fp] = fid }
+            if fsId == 0 && (fn == targetName || fp == fullPath) {
+                fsId = fid
+            }
+        }
+        dirCacheLock.lock()
+        baiduDirCache[dir] = (now, map)
+        dirCacheLock.unlock()
+
+        if fsId == 0 {
+            fsId = map["\(safeId).epub"] ?? map["\(safeId).mobi"] ?? 0
+        }
+        return fsId
+    }
+
+    private func probeBaiduDirectUrlAndRange(initialUrlStr: String, hintedSize: Int64) -> (finalUrl: URL, supportsRange: Bool, totalSize: Int64)? {
+        var currentStr = initialUrlStr
+        for _ in 0..<8 {
+            guard let url = URL(string: currentStr) else { return nil }
+            var req = URLRequest(url: url)
+            req.httpMethod = "GET"
+            req.setValue(FolioConfig.baiduPanUA, forHTTPHeaderField: "User-Agent")
+            req.setValue("bytes=0-0", forHTTPHeaderField: "Range")
+            let res = sendOnceSync(req, timeout: 12)
+            guard let http = res.response else { return nil }
+            let code = http.statusCode
+            if (300..<400).contains(code),
+               let loc = http.value(forHTTPHeaderField: "Location"), !loc.isEmpty,
+               let next = URL(string: loc, relativeTo: url)?.absoluteURL,
+               next.absoluteString != currentStr {
+                currentStr = next.absoluteString
+                continue
+            }
+            if code == 206 {
+                var total = hintedSize
+                if let cr = http.value(forHTTPHeaderField: "Content-Range"),
+                   let slash = cr.lastIndex(of: "/") {
+                    let tail = String(cr[cr.index(after: slash)...]).trimmingCharacters(in: .whitespaces)
+                    if let parsed = Int64(tail), parsed > 0 { total = parsed }
+                }
+                return (url, total > 0, total)
+            }
+            if code == 200 {
+                let len = http.expectedContentLength > 0 ? http.expectedContentLength : hintedSize
+                return (url, false, len)
+            }
+            return nil
+        }
+        return nil
+    }
+
+    private func fetchRangeSlice(session: URLSession, primaryUrl: URL, fallbackUrl: URL, start: Int64, end: Int64) -> Data? {
+        let expectedLen = Int(end - start + 1)
+        for attempt in 0..<3 {
+            let targetUrl = (attempt == 2) ? fallbackUrl : primaryUrl
+            var req = URLRequest(url: targetUrl)
+            req.httpMethod = "GET"
+            req.timeoutInterval = 35
+            req.setValue(FolioConfig.baiduPanUA, forHTTPHeaderField: "User-Agent")
+            req.setValue("bytes=\(start)-\(end)", forHTTPHeaderField: "Range")
+
+            let sem = DispatchSemaphore(value: 0)
+            var outData: Data?
+            var statusCode = 0
+            let task = session.dataTask(with: req) { data, resp, err in
+                if err == nil, let http = resp as? HTTPURLResponse {
+                    statusCode = http.statusCode
+                    outData = data
+                }
+                sem.signal()
+            }
+            task.resume()
+            if sem.wait(timeout: .now() + 40) == .timedOut {
+                task.cancel()
+                continue
+            }
+            if statusCode == 206, let d = outData, d.count == expectedLen {
+                return d
+            }
+            if statusCode == 200, start == 0, let d = outData, d.count >= expectedLen {
+                return d.prefix(expectedLen)
+            }
+        }
+        return nil
+    }
+
+    private func parallelRangeDownloadBaidu(
+        primaryUrl: URL,
+        fallbackUrl: URL,
+        totalSize: Int64,
+        safeId: String,
+        onProgress: @escaping (String, Int) -> Void
+    ) -> URL? {
+        // 动态切片：每片 256KB ~ 1MB，切 4~32 片，最多 8 条独立 TCP 连接并发拉取
+        let idealChunk = max(Int64(256 * 1024), min(Int64(1024 * 1024), (totalSize + 7) / 8))
+        var ranges: [(Int64, Int64)] = []
+        var off: Int64 = 0
+        while off < totalSize {
+            let end = min(totalSize - 1, off + idealChunk - 1)
+            ranges.append((off, end))
+            off = end + 1
+        }
+        let workerCount = min(8, ranges.count)
+        guard workerCount >= 2 else { return nil }
+
+        let tmp = FolioStorage.shared.booksDir.appendingPathComponent("\(safeId)_\(UUID().uuidString.prefix(6)).part")
+        FileManager.default.createFile(atPath: tmp.path, contents: nil)
+        guard let fh = try? FileHandle(forWritingTo: tmp) else {
+            try? FileManager.default.removeItem(at: tmp)
+            return nil
+        }
+        do {
+            try fh.truncate(atOffset: UInt64(totalSize))
+        } catch {
+            try? fh.close()
+            try? FileManager.default.removeItem(at: tmp)
+            return nil
+        }
+
+        let stateLock = NSLock()
+        let writeLock = NSLock()
+        var nextIdx = 0
+        var downloadedBytes: Int64 = 0
+        var lastPct = -1
+        var failed = false
+
+        let group = DispatchGroup()
+        for _ in 0..<workerCount {
+            group.enter()
+            DispatchQueue.global(qos: .userInitiated).async {
+                // 每个 worker 独立 ephemeral session，避免 HTTP/2 复用单条 TCP 被节点限速
+                let cfg = URLSessionConfiguration.ephemeral
+                cfg.timeoutIntervalForRequest = 25
+                cfg.timeoutIntervalForResource = 180
+                cfg.httpShouldSetCookies = false
+                let workerSession = URLSession(configuration: cfg)
+                defer {
+                    workerSession.finishTasksAndInvalidate()
+                    group.leave()
+                }
+
+                while true {
+                    stateLock.lock()
+                    if failed || nextIdx >= ranges.count {
+                        stateLock.unlock()
+                        return
+                    }
+                    let myIdx = nextIdx
+                    nextIdx += 1
+                    stateLock.unlock()
+
+                    let (s, e) = ranges[myIdx]
+                    guard let slice = self.fetchRangeSlice(session: workerSession, primaryUrl: primaryUrl, fallbackUrl: fallbackUrl, start: s, end: e) else {
+                        stateLock.lock()
+                        failed = true
+                        stateLock.unlock()
+                        return
+                    }
+
+                    var writeOk = false
+                    writeLock.lock()
+                    do {
+                        try fh.seek(toFileOffset: UInt64(s))
+                        try fh.write(contentsOf: slice)
+                        writeOk = true
+                    } catch {
+                        writeOk = false
+                    }
+                    writeLock.unlock()
+
+                    if !writeOk {
+                        stateLock.lock()
+                        failed = true
+                        stateLock.unlock()
+                        return
+                    }
+
+                    stateLock.lock()
+                    downloadedBytes += Int64(slice.count)
+                    let pct = min(99, Int((downloadedBytes * 100) / totalSize))
+                    let emit = pct != lastPct
+                    if emit { lastPct = pct }
+                    stateLock.unlock()
+                    if emit {
+                        onProgress(safeId, pct)
+                    }
+                }
+            }
+        }
+
+        group.wait()
+        try? fh.close()
+
+        if failed || downloadedBytes < totalSize {
+            try? FileManager.default.removeItem(at: tmp)
+            return nil
+        }
+        return tmp
+    }
+
     func baiduDownloadBook(accessToken: String, remotePath: String, bookId: String, onProgress: @escaping (String, Int) -> Void, completion: @escaping (Int, String, String) -> Void) {
         DispatchQueue.global(qos: .userInitiated).async {
             do {
@@ -649,49 +880,72 @@ final class FolioNetworkService {
                 let dir = nsPath.deletingLastPathComponent.isEmpty ? "/" : nsPath.deletingLastPathComponent
                 let targetName = nsPath.lastPathComponent
 
-                let listJson = try self.baiduGetJson(
-                    urlStr: "https://pan.baidu.com/rest/2.0/xpan/file?method=list&dir=\(Self.urlEncode(dir))&limit=1000&access_token=\(encToken)"
-                )
-                if (listJson["errno"] as? Int) != 0 {
-                    throw NSError(domain: "Baidu", code: -1, userInfo: [NSLocalizedDescriptionKey: Self.baiduErrMsg("查找网盘书籍", listJson)])
-                }
-                let list = (listJson["list"] as? [[String: Any]]) ?? []
-                var fsId: Int64 = 0
-                for item in list {
-                    let fn = item["server_filename"] as? String ?? ""
-                    let fp = item["path"] as? String ?? ""
-                    if fn == targetName || fp == path {
-                        fsId = (item["fs_id"] as? NSNumber)?.int64Value ?? 0
-                        break
-                    }
-                }
+                var fsId = try self.resolveBaiduFsId(dir: dir, targetName: targetName, fullPath: path, safeId: safeId, encToken: encToken, forceRefresh: false)
                 if fsId == 0 {
-                    for item in list {
-                        let fn = item["server_filename"] as? String ?? ""
-                        if fn == "\(safeId).epub" || fn == "\(safeId).mobi" {
-                            fsId = (item["fs_id"] as? NSNumber)?.int64Value ?? 0
-                            break
-                        }
-                    }
+                    fsId = try self.resolveBaiduFsId(dir: dir, targetName: targetName, fullPath: path, safeId: safeId, encToken: encToken, forceRefresh: true)
                 }
                 guard fsId != 0 else {
                     throw NSError(domain: "Baidu", code: 404, userInfo: [NSLocalizedDescriptionKey: "网盘中未找到该书籍文件（可能已被删除或尚未上传完成）"])
                 }
 
-                let metaJson = try self.baiduGetJson(
+                var metaJson = try self.baiduGetJson(
                     urlStr: "https://pan.baidu.com/rest/2.0/xpan/multimedia?method=filemetas&fsids=\(Self.urlEncode("[\(fsId)]"))&dlink=1&access_token=\(encToken)"
                 )
+                if (metaJson["errno"] as? Int) != 0 || ((metaJson["list"] as? [[String: Any]])?.first?["dlink"] as? String ?? "").isEmpty {
+                    // 缓存 fs_id 可能过期，强制刷新一次目录重试
+                    fsId = try self.resolveBaiduFsId(dir: dir, targetName: targetName, fullPath: path, safeId: safeId, encToken: encToken, forceRefresh: true)
+                    guard fsId != 0 else {
+                        throw NSError(domain: "Baidu", code: 404, userInfo: [NSLocalizedDescriptionKey: "网盘中未找到该书籍文件（可能已被删除或尚未上传完成）"])
+                    }
+                    metaJson = try self.baiduGetJson(
+                        urlStr: "https://pan.baidu.com/rest/2.0/xpan/multimedia?method=filemetas&fsids=\(Self.urlEncode("[\(fsId)]"))&dlink=1&access_token=\(encToken)"
+                    )
+                }
                 if (metaJson["errno"] as? Int) != 0 {
                     throw NSError(domain: "Baidu", code: -1, userInfo: [NSLocalizedDescriptionKey: Self.baiduErrMsg("获取网盘直链", metaJson)])
                 }
                 let metaList = (metaJson["list"] as? [[String: Any]]) ?? []
-                guard let dlink = metaList.first?["dlink"] as? String, !dlink.isEmpty else {
+                guard let firstMeta = metaList.first,
+                      let dlink = firstMeta["dlink"] as? String, !dlink.isEmpty else {
                     throw NSError(domain: "Baidu", code: 500, userInfo: [NSLocalizedDescriptionKey: "未获取到百度网盘下载链接"])
                 }
+                let hintedSize = (firstMeta["size"] as? NSNumber)?.int64Value ?? 0
+                let dlUrlStr = dlink + (dlink.contains("?") ? "&" : "?") + "access_token=\(encToken)"
 
-                let dlUrl = dlink + (dlink.contains("?") ? "&" : "?") + "access_token=\(encToken)"
+                // 优先尝试 8 并发 Range 分片高速下载（对 >= 256KB 文件）
+                if let fallbackUrl = URL(string: dlUrlStr),
+                   let probe = self.probeBaiduDirectUrlAndRange(initialUrlStr: dlUrlStr, hintedSize: hintedSize),
+                   probe.supportsRange,
+                   probe.totalSize >= 256 * 1024,
+                   let tmpFile = self.parallelRangeDownloadBaidu(
+                        primaryUrl: probe.finalUrl,
+                        fallbackUrl: fallbackUrl,
+                        totalSize: probe.totalSize,
+                        safeId: safeId,
+                        onProgress: onProgress
+                   ) {
+                    if let detected = FolioStorage.detectBookExtension(at: tmpFile) {
+                        let outURL = FolioStorage.shared.booksDir.appendingPathComponent(safeId + detected.ext)
+                        FolioStorage.shared.deleteOtherVariants(id: safeId, keepExt: detected.ext)
+                        try? FileManager.default.removeItem(at: outURL)
+                        try FileManager.default.moveItem(at: tmpFile, to: outURL)
+                        let payload: [String: Any] = [
+                            "id": safeId,
+                            "format": String(detected.ext.dropFirst()),
+                            "size": detected.size,
+                            "url": "\(FolioConfig.appOrigin)/books/\(safeId)\(detected.ext)",
+                        ]
+                        let jsonData = try JSONSerialization.data(withJSONObject: payload, options: [])
+                        completion(200, String(data: jsonData, encoding: .utf8) ?? "{}", "")
+                        return
+                    } else {
+                        try? FileManager.default.removeItem(at: tmpFile)
+                    }
+                }
+
+                // 小文件或服务器不支持 Range 时无缝回落单连接流式下载
                 self.streamDownloadBook(
-                    initialUrlStr: dlUrl,
+                    initialUrlStr: dlUrlStr,
                     safeId: safeId,
                     customHeaders: ["User-Agent": FolioConfig.baiduPanUA],
                     useWebKitCookies: false,
@@ -733,8 +987,8 @@ private final class StreamDownloadTaskHelper: NSObject, URLSessionDataDelegate, 
 
     func execute(url: URL, headers: [String: String]) -> Result {
         let cfg = URLSessionConfiguration.ephemeral
-        cfg.timeoutIntervalForRequest = 15
-        cfg.timeoutIntervalForResource = 75
+        cfg.timeoutIntervalForRequest = 20
+        cfg.timeoutIntervalForResource = 240
         cfg.httpShouldSetCookies = false
         let sess = URLSession(configuration: cfg, delegate: self, delegateQueue: nil)
         defer { sess.finishTasksAndInvalidate() }
@@ -745,7 +999,7 @@ private final class StreamDownloadTaskHelper: NSObject, URLSessionDataDelegate, 
 
         let task = sess.dataTask(with: req)
         task.resume()
-        if sem.wait(timeout: .now() + 80) == .timedOut {
+        if sem.wait(timeout: .now() + 250) == .timedOut {
             task.cancel()
             cleanupFile()
             result.error = "下载超时"

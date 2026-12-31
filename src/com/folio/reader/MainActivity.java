@@ -59,6 +59,7 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.io.RandomAccessFile;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.net.URLEncoder;
@@ -75,9 +76,13 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 
 public class MainActivity extends Activity {
     private static final int REQ_PICK_EPUB = 1001;
@@ -380,7 +385,226 @@ public class MainActivity extends Activity {
         }
     }
 
-    private JSONObject baiduDownloadBookSync(String accessToken, String remotePath, String safeId) throws Exception {
+    private static class BaiduDirCacheEntry {
+        final long ts;
+        final Map<String, Long> map;
+        BaiduDirCacheEntry(long ts, Map<String, Long> map) {
+            this.ts = ts;
+            this.map = map;
+        }
+    }
+
+    private final ConcurrentHashMap<String, BaiduDirCacheEntry> baiduDirCache = new ConcurrentHashMap<>();
+
+    private long resolveBaiduFsId(String dir, String targetName, String fullPath, String safeId, String encodedToken, boolean forceRefresh) throws Exception {
+        long now = System.currentTimeMillis();
+        if (!forceRefresh) {
+            BaiduDirCacheEntry cached = baiduDirCache.get(dir);
+            if (cached != null && now - cached.ts < 60000L) {
+                Long fid = cached.map.get(targetName);
+                if (fid == null) fid = cached.map.get(fullPath);
+                if (fid == null) fid = cached.map.get(safeId + ".epub");
+                if (fid == null) fid = cached.map.get(safeId + ".mobi");
+                if (fid != null && fid != 0L) return fid;
+            }
+        }
+        String listUrl = "https://pan.baidu.com/rest/2.0/xpan/file?method=list"
+                + "&dir=" + URLEncoder.encode(dir, "UTF-8")
+                + "&limit=1000&access_token=" + encodedToken;
+        JSONObject listJson = baiduGetJson(listUrl);
+        if (listJson.optInt("errno", -1) != 0) {
+            throw new IOException(baiduErrMsg("查找网盘书籍", listJson));
+        }
+        JSONArray list = listJson.optJSONArray("list");
+        Map<String, Long> map = new HashMap<>();
+        long fsId = 0;
+        if (list != null) {
+            for (int i = 0; i < list.length(); i++) {
+                JSONObject item = list.optJSONObject(i);
+                if (item == null) continue;
+                long fid = item.optLong("fs_id", 0);
+                if (fid == 0) continue;
+                String fn = item.optString("server_filename", "");
+                String fp = item.optString("path", "");
+                if (!fn.isEmpty()) map.put(fn, fid);
+                if (!fp.isEmpty()) map.put(fp, fid);
+                if (fsId == 0 && (targetName.equals(fn) || fullPath.equals(fp))) {
+                    fsId = fid;
+                }
+            }
+        }
+        baiduDirCache.put(dir, new BaiduDirCacheEntry(now, map));
+        if (fsId == 0) {
+            Long f1 = map.get(safeId + ".epub");
+            Long f2 = map.get(safeId + ".mobi");
+            if (f1 != null && f1 != 0) fsId = f1;
+            else if (f2 != null && f2 != 0) fsId = f2;
+        }
+        return fsId;
+    }
+
+    private byte[] fetchBaiduRangeSlice(String primaryUrl, String fallbackUrl, long start, long end) {
+        int expectedLen = (int) (end - start + 1);
+        for (int attempt = 0; attempt < 3; attempt++) {
+            String target = (attempt == 2) ? fallbackUrl : primaryUrl;
+            HttpURLConnection c = null;
+            try {
+                String cur = target;
+                int code = 0;
+                for (int hop = 0; hop < 6; hop++) {
+                    c = (HttpURLConnection) new URL(cur).openConnection();
+                    c.setConnectTimeout(15000);
+                    c.setReadTimeout(35000);
+                    c.setInstanceFollowRedirects(false);
+                    c.setRequestProperty("User-Agent", BAIDU_PAN_UA);
+                    c.setRequestProperty("Range", "bytes=" + start + "-" + end);
+                    code = c.getResponseCode();
+                    if (code >= 300 && code < 400) {
+                        String loc = c.getHeaderField("Location");
+                        c.disconnect();
+                        c = null;
+                        if (loc == null || loc.isEmpty()) break;
+                        cur = new URL(new URL(cur), loc).toString();
+                        continue;
+                    }
+                    break;
+                }
+                if (c != null && (code == 206 || (code == 200 && start == 0))) {
+                    ByteArrayOutputStream bos = new ByteArrayOutputStream(expectedLen);
+                    try (InputStream is = c.getInputStream()) {
+                        byte[] buf = new byte[32768];
+                        int n;
+                        while ((n = is.read(buf)) != -1 && bos.size() < expectedLen) {
+                            int take = Math.min(n, expectedLen - bos.size());
+                            bos.write(buf, 0, take);
+                        }
+                    }
+                    byte[] arr = bos.toByteArray();
+                    if (arr.length == expectedLen) return arr;
+                }
+            } catch (Exception ignored) {
+            } finally {
+                if (c != null) c.disconnect();
+            }
+        }
+        return null;
+    }
+
+    private boolean tryParallelRangeDownloadBaidu(String initialUrl, long hintedSize, File tmp, final String safeId) {
+        HttpURLConnection probeConn = null;
+        String finalUrl = initialUrl;
+        long totalSize = hintedSize;
+        boolean supportsRange = false;
+        try {
+            for (int hop = 0; hop < 8; hop++) {
+                probeConn = (HttpURLConnection) new URL(finalUrl).openConnection();
+                probeConn.setConnectTimeout(12000);
+                probeConn.setReadTimeout(12000);
+                probeConn.setInstanceFollowRedirects(false);
+                probeConn.setRequestProperty("User-Agent", BAIDU_PAN_UA);
+                probeConn.setRequestProperty("Range", "bytes=0-0");
+                int code = probeConn.getResponseCode();
+                if (code >= 300 && code < 400) {
+                    String loc = probeConn.getHeaderField("Location");
+                    probeConn.disconnect();
+                    probeConn = null;
+                    if (loc == null || loc.isEmpty()) return false;
+                    finalUrl = new URL(new URL(finalUrl), loc).toString();
+                    continue;
+                }
+                if (code == 206) {
+                    String cr = probeConn.getHeaderField("Content-Range");
+                    if (cr != null && cr.contains("/")) {
+                        try {
+                            long parsed = Long.parseLong(cr.substring(cr.lastIndexOf('/') + 1).trim());
+                            if (parsed > 0) totalSize = parsed;
+                        } catch (Exception ignored) {}
+                    }
+                    supportsRange = totalSize >= 256L * 1024L;
+                }
+                break;
+            }
+        } catch (Exception ignored) {
+            return false;
+        } finally {
+            if (probeConn != null) probeConn.disconnect();
+        }
+        if (!supportsRange || totalSize < 256L * 1024L) return false;
+
+        long chunkSize = Math.max(256L * 1024L, Math.min(1024L * 1024L, (totalSize + 7L) / 8L));
+        final List<long[]> ranges = new ArrayList<>();
+        for (long off = 0; off < totalSize; ) {
+            long end = Math.min(totalSize - 1, off + chunkSize - 1);
+            ranges.add(new long[]{off, end});
+            off = end + 1;
+        }
+        int workers = Math.min(8, ranges.size());
+        if (workers < 2) return false;
+
+        RandomAccessFile raf = null;
+        ExecutorService pool = Executors.newFixedThreadPool(workers);
+        try {
+            raf = new RandomAccessFile(tmp, "rw");
+            raf.setLength(totalSize);
+            final RandomAccessFile sharedRaf = raf;
+            final Object writeLock = new Object();
+            final AtomicInteger nextIdx = new AtomicInteger(0);
+            final AtomicLong downloaded = new AtomicLong(0);
+            final AtomicInteger lastPct = new AtomicInteger(-1);
+            final AtomicBoolean failed = new AtomicBoolean(false);
+            final CountDownLatch latch = new CountDownLatch(workers);
+            final String pUrl = finalUrl;
+            final long fTotal = totalSize;
+
+            for (int w = 0; w < workers; w++) {
+                pool.execute(() -> {
+                    try {
+                        while (!failed.get()) {
+                            int idx = nextIdx.getAndIncrement();
+                            if (idx >= ranges.size()) break;
+                            long[] r = ranges.get(idx);
+                            byte[] data = fetchBaiduRangeSlice(pUrl, initialUrl, r[0], r[1]);
+                            if (data == null) {
+                                failed.set(true);
+                                break;
+                            }
+                            synchronized (writeLock) {
+                                sharedRaf.seek(r[0]);
+                                sharedRaf.write(data);
+                            }
+                            long done = downloaded.addAndGet(data.length);
+                            int pct = (int) Math.min(99, (done * 100L) / fTotal);
+                            if (lastPct.getAndSet(pct) != pct) {
+                                notifyDownloadProgress(safeId, pct);
+                            }
+                        }
+                    } catch (Exception e) {
+                        failed.set(true);
+                    } finally {
+                        latch.countDown();
+                    }
+                });
+            }
+            latch.await();
+            raf.close();
+            raf = null;
+            if (failed.get() || downloaded.get() < totalSize) {
+                tmp.delete();
+                return false;
+            }
+            return true;
+        } catch (Exception e) {
+            tmp.delete();
+            return false;
+        } finally {
+            pool.shutdownNow();
+            if (raf != null) {
+                try { raf.close(); } catch (Exception ignored) {}
+            }
+        }
+    }
+
+    private JSONObject baiduDownloadBookSync(String accessToken, String remotePath, final String safeId) throws Exception {
         if (accessToken == null || accessToken.trim().isEmpty()) {
             throw new IOException("尚未完成百度网盘授权");
         }
@@ -393,67 +617,74 @@ public class MainActivity extends Activity {
         String dir = slash > 0 ? path.substring(0, slash) : "/";
         String targetName = path.substring(slash + 1);
 
-        // 1. 列出所在目录获取最新 fs_id
-        String listUrl = "https://pan.baidu.com/rest/2.0/xpan/file?method=list"
-                + "&dir=" + URLEncoder.encode(dir, "UTF-8")
-                + "&limit=1000&access_token=" + encodedToken;
-        JSONObject listJson = baiduGetJson(listUrl);
-        if (listJson.optInt("errno", -1) != 0) {
-            throw new IOException(baiduErrMsg("查找网盘书籍", listJson));
-        }
-        JSONArray list = listJson.optJSONArray("list");
-        long fsId = 0;
-        if (list != null) {
-            for (int i = 0; i < list.length(); i++) {
-                JSONObject item = list.optJSONObject(i);
-                if (item == null) continue;
-                String fn = item.optString("server_filename", "");
-                String fp = item.optString("path", "");
-                if (targetName.equals(fn) || path.equals(fp)) {
-                    fsId = item.optLong("fs_id", 0);
-                    break;
-                }
-            }
-            // 兼容旧条目扩展名变化（按 safeId 匹配 .epub / .mobi）
-            if (fsId == 0) {
-                for (int i = 0; i < list.length(); i++) {
-                    JSONObject item = list.optJSONObject(i);
-                    if (item == null) continue;
-                    String fn = item.optString("server_filename", "");
-                    if ((safeId + ".epub").equals(fn) || (safeId + ".mobi").equals(fn)) {
-                        fsId = item.optLong("fs_id", 0);
-                        break;
-                    }
-                }
-            }
+        // 1. 优先命中 60 秒目录缓存获取 fs_id
+        long fsId = resolveBaiduFsId(dir, targetName, path, safeId, encodedToken, false);
+        if (fsId == 0) {
+            fsId = resolveBaiduFsId(dir, targetName, path, safeId, encodedToken, true);
         }
         if (fsId == 0) {
             throw new IOException("网盘中未找到该书籍文件（可能已被删除或尚未上传完成）");
         }
 
-        // 2. 获取 dlink
+        // 2. 获取 dlink（若缓存 fs_id 失效则强刷一次目录重试）
         String metaUrl = "https://pan.baidu.com/rest/2.0/xpan/multimedia?method=filemetas"
                 + "&fsids=" + URLEncoder.encode("[" + fsId + "]", "UTF-8")
                 + "&dlink=1&access_token=" + encodedToken;
         JSONObject metaJson = baiduGetJson(metaUrl);
-        if (metaJson.optInt("errno", -1) != 0) {
-            throw new IOException(baiduErrMsg("获取网盘直链", metaJson));
-        }
         JSONArray metaList = metaJson.optJSONArray("list");
-        String dlink = (metaList != null && metaList.length() > 0 && metaList.optJSONObject(0) != null)
+        String dlink = (metaJson.optInt("errno", -1) == 0 && metaList != null && metaList.length() > 0 && metaList.optJSONObject(0) != null)
                 ? metaList.optJSONObject(0).optString("dlink", "") : "";
+        if (dlink.isEmpty()) {
+            fsId = resolveBaiduFsId(dir, targetName, path, safeId, encodedToken, true);
+            if (fsId == 0) throw new IOException("网盘中未找到该书籍文件（可能已被删除或尚未上传完成）");
+            metaUrl = "https://pan.baidu.com/rest/2.0/xpan/multimedia?method=filemetas"
+                    + "&fsids=" + URLEncoder.encode("[" + fsId + "]", "UTF-8")
+                    + "&dlink=1&access_token=" + encodedToken;
+            metaJson = baiduGetJson(metaUrl);
+            if (metaJson.optInt("errno", -1) != 0) {
+                throw new IOException(baiduErrMsg("获取网盘直链", metaJson));
+            }
+            metaList = metaJson.optJSONArray("list");
+            dlink = (metaList != null && metaList.length() > 0 && metaList.optJSONObject(0) != null)
+                    ? metaList.optJSONObject(0).optString("dlink", "") : "";
+        }
         if (dlink.isEmpty()) throw new IOException("未获取到百度网盘下载链接");
+        long hintedSize = (metaList != null && metaList.length() > 0 && metaList.optJSONObject(0) != null)
+                ? metaList.optJSONObject(0).optLong("size", 0) : 0;
 
-        // 3. 携带 pan.baidu.com UA 跟随重定向下载文件流
+        // 3. 优先尝试 8 并发 Range 分片高速下载；不适用或失败时回落单连接流式下载
         String currentUrl = dlink + (dlink.contains("?") ? "&" : "?") + "access_token=" + encodedToken;
         File tmp = new File(booksDir, safeId + ".part");
+        if (tryParallelRangeDownloadBaidu(currentUrl, hintedSize, tmp, safeId)) {
+            byte[] header = new byte[68];
+            int headerLen = 0;
+            long total = tmp.length();
+            try (FileInputStream fis = new FileInputStream(tmp)) {
+                headerLen = Math.max(0, fis.read(header));
+            }
+            String ext = detectBookExtension(header, headerLen, total);
+            if (ext != null) {
+                File out = new File(booksDir, safeId + ext);
+                deleteOtherBookVariants(safeId, ext);
+                if (out.exists()) out.delete();
+                tmp.renameTo(out);
+                JSONObject res = new JSONObject();
+                res.put("id", safeId);
+                res.put("format", ext.substring(1));
+                res.put("size", total);
+                res.put("url", APP_ORIGIN + "/books/" + safeId + ext);
+                return res;
+            }
+            tmp.delete();
+        }
+
         HttpURLConnection conn = null;
         try {
             int code = 0;
             for (int hop = 0; hop < 8; hop++) {
                 conn = (HttpURLConnection) new URL(currentUrl).openConnection();
                 conn.setConnectTimeout(15000);
-                conn.setReadTimeout(60000);
+                conn.setReadTimeout(120000);
                 conn.setInstanceFollowRedirects(false);
                 conn.setRequestProperty("User-Agent", BAIDU_PAN_UA);
                 code = conn.getResponseCode();
