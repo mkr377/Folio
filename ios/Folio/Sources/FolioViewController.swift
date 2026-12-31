@@ -1,6 +1,107 @@
 import UIKit
 import WebKit
 import UniformTypeIdentifiers
+import AVFoundation
+import MediaPlayer
+
+private final class FolioVolumeKeyInterceptor {
+    private weak var hostView: UIView?
+    private let onVolumeKey: (String) -> Void
+
+    private var active = false
+    private var volumeView: MPVolumeView?
+    private var volumeObs: NSKeyValueObservation?
+    private var anchorVolume: Float = 0.5
+    private var ignoreUntil: TimeInterval = 0
+
+    init(hostView: UIView, onVolumeKey: @escaping (String) -> Void) {
+        self.hostView = hostView
+        self.onVolumeKey = onVolumeKey
+    }
+
+    deinit {
+        stop()
+    }
+
+    func start() {
+        guard !active, let hostView = hostView else { return }
+        active = true
+
+        let session = AVAudioSession.sharedInstance()
+        do {
+            try session.setCategory(.ambient, options: [.mixWithOthers])
+            try session.setActive(true)
+        } catch {}
+
+        // 屏幕外隐藏的 MPVolumeView 用于压制系统音量弹窗并复位滑块
+        let vv = MPVolumeView(frame: CGRect(x: -2000, y: -2000, width: 120, height: 40))
+        vv.alpha = 0.01
+        vv.isUserInteractionEnabled = false
+        hostView.addSubview(vv)
+        self.volumeView = vv
+
+        let current = session.outputVolume
+        // 若系统音量正处于 0% 或 100% 极端位置，微调至安全锚点，保证上下键都能触发翻页
+        if current < 0.08 {
+            anchorVolume = 0.12
+            setSliderVolume(anchorVolume)
+        } else if current > 0.92 {
+            anchorVolume = 0.88
+            setSliderVolume(anchorVolume)
+        } else {
+            anchorVolume = current
+        }
+
+        ignoreUntil = Date().timeIntervalSince1970 + 0.25
+        volumeObs = session.observe(\.outputVolume, options: [.new, .old]) { [weak self] _, change in
+            DispatchQueue.main.async {
+                self?.handleVolumeChanged(newVal: change.newValue, oldVal: change.oldValue)
+            }
+        }
+    }
+
+    func stop() {
+        guard active else { return }
+        active = false
+        volumeObs?.invalidate()
+        volumeObs = nil
+        volumeView?.removeFromSuperview()
+        volumeView = nil
+    }
+
+    private func findVolumeSlider() -> UISlider? {
+        guard let vv = volumeView else { return nil }
+        for sub in vv.subviews {
+            if let slider = sub as? UISlider { return slider }
+        }
+        return nil
+    }
+
+    private func setSliderVolume(_ val: Float) {
+        ignoreUntil = Date().timeIntervalSince1970 + 0.22
+        let apply = {
+            if let slider = self.findVolumeSlider() {
+                slider.setValue(val, animated: false)
+                slider.sendActions(for: .touchUpInside)
+            }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.02, execute: apply)
+    }
+
+    private func handleVolumeChanged(newVal: Float?, oldVal: Float?) {
+        guard active, let nv = newVal else { return }
+        let now = Date().timeIntervalSince1970
+        if now < ignoreUntil { return }
+        let ref = oldVal ?? anchorVolume
+        if nv < ref - 0.001 || nv < anchorVolume - 0.001 {
+            onVolumeKey("down")
+            setSliderVolume(anchorVolume)
+        } else if nv > ref + 0.001 || nv > anchorVolume + 0.001 {
+            onVolumeKey("up")
+            setSliderVolume(anchorVolume)
+        }
+    }
+}
 
 private final class WeakScriptMessageHandler: NSObject, WKScriptMessageHandler {
     weak var delegate: WKScriptMessageHandler?
@@ -16,8 +117,11 @@ final class FolioViewController: UIViewController, WKNavigationDelegate, WKUIDel
     private var webView: WKWebView!
     private let bgRunner = FolioBgWebRunner()
 
-    private var lightStatusBarIcons = false
+    private var lightStatusBarIcons = true
     private var statusBarHidden = false
+    private var volumePagingEnabled = true
+    private var isReadingImmersive = false
+    private var volumeInterceptor: FolioVolumeKeyInterceptor?
     private var pendingTargetBookId: String = ""
     private var pageReady = false
     private var pendingIncomingURLs: [URL] = []
@@ -25,7 +129,8 @@ final class FolioViewController: UIViewController, WKNavigationDelegate, WKUIDel
     private var toastHideWork: DispatchWorkItem?
 
     override var preferredStatusBarStyle: UIStatusBarStyle {
-        lightStatusBarIcons ? .lightContent : .darkContent
+        // 前端约定 lightIcons=true 表示浅色背景配深色状态栏图标，false 表示深色背景配浅色图标
+        lightStatusBarIcons ? .darkContent : .lightContent
     }
 
     override var prefersStatusBarHidden: Bool {
@@ -36,11 +141,37 @@ final class FolioViewController: UIViewController, WKNavigationDelegate, WKUIDel
         .fade
     }
 
+    deinit {
+        NotificationCenter.default.removeObserver(self)
+        volumeInterceptor?.stop()
+    }
+
     override func viewDidLoad() {
         super.viewDidLoad()
         view.backgroundColor = UIColor(folioHex: "#F7F6F2")
         setupWebView()
+        volumeInterceptor = FolioVolumeKeyInterceptor(hostView: view) { [weak self] dir in
+            self?.evalJS("window.__folioVolumeKey && window.__folioVolumeKey(\(FolioConfig.jsonQuote(dir)));")
+        }
+        NotificationCenter.default.addObserver(self, selector: #selector(onAppWillResignActive), name: UIApplication.willResignActiveNotification, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(onAppDidBecomeActive), name: UIApplication.didBecomeActiveNotification, object: nil)
         loadApp()
+    }
+
+    private func updateVolumePagingState() {
+        if isReadingImmersive && volumePagingEnabled && UIApplication.shared.applicationState == .active {
+            volumeInterceptor?.start()
+        } else {
+            volumeInterceptor?.stop()
+        }
+    }
+
+    @objc private func onAppWillResignActive() {
+        volumeInterceptor?.stop()
+    }
+
+    @objc private func onAppDidBecomeActive() {
+        updateVolumePagingState()
     }
 
     private func setupWebView() {
@@ -493,11 +624,15 @@ final class FolioViewController: UIViewController, WKNavigationDelegate, WKUIDel
             setNeedsStatusBarAppearanceUpdate()
 
         case "setImmersive":
-            statusBarHidden = boolVal("enabled")
+            let enabled = boolVal("enabled")
+            isReadingImmersive = enabled
+            statusBarHidden = enabled
             setNeedsStatusBarAppearanceUpdate()
+            updateVolumePagingState()
 
         case "setVolumePaging":
-            break // iOS reserves hardware volume buttons for system volume
+            volumePagingEnabled = boolVal("enabled")
+            updateVolumePagingState()
 
         case "openExternalUrl":
             if let u = URL(string: str("url")) {

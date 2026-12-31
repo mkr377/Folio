@@ -96,8 +96,9 @@
       cfg.accessToken = token;
       saveConfig(cfg);
       fetchUserInfo().catch(() => {});
-      toast("百度网盘授权成功");
+      toast("百度网盘授权成功，正在自动同步…");
       window.dispatchEvent(new CustomEvent("folio:baidu-changed"));
+      window.dispatchEvent(new CustomEvent("folio:baidu-authorized"));
       return true;
     }
     return false;
@@ -132,6 +133,41 @@
       fsId: (res && res.fs_id) || 0,
       rapid: !!(res && res.rapid),
     };
+  }
+
+  async function listRemoteBooks() {
+    const cfg = getConfig();
+    if (!cfg.accessToken) return null;
+    const token = encodeURIComponent(cfg.accessToken);
+    const booksDir = getBooksDir(cfg);
+    try {
+      const listUrl = `https://pan.baidu.com/rest/2.0/xpan/file?method=list&dir=${encodeURIComponent(booksDir)}&limit=1000&access_token=${token}`;
+      const res = await httpRequest("GET", listUrl, PAN_HEADERS);
+      if (res.status !== 200 || !res.body) return null;
+      const json = JSON.parse(res.body);
+      if (json.errno === -6 || json.errno === 110 || json.errno === 111) {
+        throw new Error("百度网盘授权已失效，请重新授权");
+      }
+      if (json.errno === -9) return new Map(); // 目录尚未创建
+      if (json.errno !== 0) return null;
+      const map = new Map();
+      (json.list || []).forEach((item) => {
+        if (!item || item.isdir) return;
+        const fn = String(item.server_filename || "");
+        const m = fn.match(/^(.+)\.(epub|mobi)$/i);
+        if (m) {
+          map.set(m[1], {
+            path: item.path || `${booksDir}/${fn}`,
+            format: m[2].toLowerCase(),
+            size: Number(item.size || 0),
+          });
+        }
+      });
+      return map;
+    } catch (e) {
+      if (e && /授权已失效/.test(e.message || "")) throw e;
+      return null;
+    }
   }
 
   async function downloadBook(cloudPath, bookId) {
@@ -301,6 +337,7 @@
     extractToken,
     handleOAuthCallback,
     fetchUserInfo,
+    listRemoteBooks,
     uploadBook,
     downloadBook,
     syncNow,

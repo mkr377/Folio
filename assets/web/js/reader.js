@@ -359,7 +359,7 @@
     }
   }
 
-  async function openBook(bookMeta) {
+  async function openBook(bookMeta, opts) {
     try {
       let epub;
       if (bookMeta.isSample) {
@@ -392,7 +392,10 @@
       toggleDrawer(false);
 
       const saved = getAllProgress()[bookMeta.id] || { chapterIndex: 0, pctInChapter: 0 };
-      await renderChapter(saved.chapterIndex || 0, saved.pctInChapter || 0);
+      const hasCustomChapter = opts && typeof opts.chapterIndex === "number" && opts.chapterIndex >= 0;
+      const targetChapter = hasCustomChapter ? opts.chapterIndex : (saved.chapterIndex || 0);
+      const targetPct = hasCustomChapter ? 0 : (saved.pctInChapter || 0);
+      await renderChapter(targetChapter, targetPct);
       requestAnimationFrame(() => {
         overlay.style.transition = "opacity 0.18s ease";
         overlay.style.opacity = "1";

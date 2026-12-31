@@ -248,7 +248,7 @@
     });
   }
 
-  async function downloadCloudBookAndOpen(meta) {
+  async function downloadCloudBookAndOpen(meta, openOpts) {
     if (!meta || !meta.cloudPath) {
       toast("该书籍缺少网盘路径，请重新同步或重新下载");
       return;
@@ -286,7 +286,7 @@
       renderMe();
       const updated = nextBooks.find((b) => b.id === bookId);
       toast(`《${meta.title}》已从网盘下载完成`);
-      if (updated) window.FolioReader.openBook(updated);
+      if (updated) window.FolioReader.openBook(updated, openOpts);
     } catch (e) {
       saveBooks(
         getBooks().map((b) =>
@@ -1220,8 +1220,14 @@
       next.accessToken = window.FolioBaidu.extractToken($("bd-token").value);
       window.FolioBaidu.saveConfig(next);
       renderMe();
-      toast("百度网盘配置已保存");
-      if (next.accessToken) window.FolioBaidu.fetchUserInfo().catch(() => {});
+      if (next.accessToken) {
+        closeModal();
+        toast("已保存百度网盘配置，正在自动同步…");
+        window.FolioBaidu.fetchUserInfo().catch(() => {});
+        triggerSync({ silent: false });
+      } else {
+        toast("百度网盘配置已保存");
+      }
     };
 
     $("bd-oauth-btn").onclick = () => {
@@ -1383,17 +1389,57 @@
     }
   }
 
+  let syncInFlight = false;
+  let lastAutoSyncAt = 0;
+
   async function triggerSync(opts) {
     const silent = !!(opts && opts.silent);
     const skipPendingUpload = !!(opts && opts.skipPendingUpload);
+    const isAutoStartup = !!(opts && opts.isAutoStartup);
     if (!window.FolioBaidu.isConnected()) {
       if (!silent) openBaiduModal();
       return;
     }
+    if (syncInFlight) {
+      if (!silent) toast("正在与百度网盘同步中，请稍候…");
+      return;
+    }
+    syncInFlight = true;
+    lastAutoSyncAt = Date.now();
     if (!silent) toast("正在与百度网盘同步…");
     try {
+      const beforeShelfIds = new Set(getBooks().filter((b) => b && !b.isSample).map((b) => b.id));
       reconcileShelfWithLocalFiles();
       let uploadedCount = 0;
+
+      // 0. 拉取网盘 /apps/Folio/books/ 实际文件列表，比对云端书籍与本地是否真实一致
+      let remoteBookMap = null;
+      if (typeof window.FolioBaidu.listRemoteBooks === "function") {
+        remoteBookMap = await window.FolioBaidu.listRemoteBooks();
+        if (remoteBookMap instanceof Map) {
+          const checked = getBooks().map((b) => {
+            if (!b || b.isSample) return b;
+            const hit = remoteBookMap.get(b.id);
+            if (hit) {
+              if (!b.cloudSynced || b.cloudPath !== hit.path) {
+                return Object.assign({}, b, {
+                  cloudSynced: true,
+                  cloudPath: hit.path,
+                  format: b.format || hit.format,
+                  fileSize: b.fileSize || hit.size || 0,
+                });
+              }
+              return b;
+            }
+            // 网盘里实际不存在该文件，若本机有文件则重置为待补传
+            if (b.url && b.cloudSynced) {
+              return Object.assign({}, b, { cloudSynced: false, cloudPath: "" });
+            }
+            return b;
+          });
+          saveBooks(checked);
+        }
+      }
 
       // 1. 补传本地尚未备份到网盘的电子书正文
       if (!skipPendingUpload && window.FolioStore.isNative) {
@@ -1445,6 +1491,7 @@
       setItem("readMinutes", res.merged.readMinutes);
       const finalBooks = applyMergedBooksToShelf(res.merged.books || []);
       const cloudShells = finalBooks.filter((b) => b.status === "cloud").length;
+      const addedFromCloud = finalBooks.filter((b) => b && !b.isSample && !beforeShelfIds.has(b.id)).length;
       renderShelf();
       renderMe();
       if (!silent) {
@@ -1452,10 +1499,96 @@
         if (uploadedCount > 0) parts.push(`备份 ${uploadedCount} 本到网盘`);
         if (cloudShells > 0) parts.push(`云端空壳 ${cloudShells} 本`);
         toast(parts.length ? `同步完成（${parts.join("，")}）` : "同步完成，书架与进度已是最新");
+      } else if (isAutoStartup && (uploadedCount > 0 || addedFromCloud > 0)) {
+        const parts = [];
+        if (addedFromCloud > 0) parts.push(`同步 ${addedFromCloud} 本云端书`);
+        if (uploadedCount > 0) parts.push(`备份 ${uploadedCount} 本到网盘`);
+        toast(`已自动比对网盘：${parts.join("，")}`);
       }
     } catch (e) {
       if (!silent) toast("同步失败：" + ((e && e.message) || e));
+    } finally {
+      syncInFlight = false;
     }
+  }
+
+  function openHighlightsModal() {
+    const hls = getItem("highlights", []);
+    if (!hls.length) {
+      openModal(
+        "划线与想法",
+        `<div class="empty-state" style="padding:36px 12px;">
+          <div class="empty-icon">✍️</div>
+          <div class="empty-title">还没有划线或想法</div>
+          <div class="empty-sub">在阅读正文时选中文字即可添加划线、写下想法，并自动随百度网盘跨设备同步</div>
+        </div>`
+      );
+      return;
+    }
+    const booksById = new Map(getBooks().map((b) => [b.id, b]));
+    const cardsHtml = hls
+      .map((h) => {
+        const colorCls = h.color && ["blue", "green", "pink"].includes(h.color) ? `hl-${h.color}` : "";
+        const timeStr = h.createdAt ? new Date(h.createdAt).toLocaleDateString("zh-CN") : "";
+        const hasBook = booksById.has(h.bookId);
+        return `<div class="hl-card" data-hl-id="${escapeHtml(h.id)}">
+          <div class="hl-card-head">
+            <div class="hl-book-name">《${escapeHtml(h.bookTitle || "未命名")}》</div>
+            <div class="hl-time">${escapeHtml(timeStr)}</div>
+          </div>
+          <div class="hl-quote ${colorCls}">${escapeHtml(h.text || "")}</div>
+          ${h.note ? `<div class="hl-note">想法：${escapeHtml(h.note)}</div>` : ""}
+          <div class="hl-actions">
+            ${hasBook ? `<button type="button" class="hl-link-btn" data-hl-open="${escapeHtml(h.id)}">查看原文</button>` : ""}
+            <button type="button" class="hl-link-btn danger" data-hl-del="${escapeHtml(h.id)}">删除</button>
+          </div>
+        </div>`;
+      })
+      .join("");
+
+    openModal(
+      `划线与想法（${hls.length}）`,
+      `<div class="btn-row" style="margin-top:0;margin-bottom:10px;">
+         <button id="hl-export-md" class="btn-block">导出全部为 Markdown</button>
+       </div>
+       <div class="hl-list">${cardsHtml}</div>`,
+      "detail-sheet"
+    );
+
+    const exportBtn = $("hl-export-md");
+    if (exportBtn) exportBtn.onclick = () => exportNotesMarkdown();
+
+    document.querySelectorAll("[data-hl-open]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const hid = btn.dataset.hlOpen;
+        const item = getItem("highlights", []).find((x) => x.id === hid);
+        if (!item) return;
+        const book = getBooks().find((b) => b.id === item.bookId);
+        if (!book) {
+          toast("该书已不在书架中");
+          return;
+        }
+        closeModal();
+        const openOpts = typeof item.chapterIndex === "number" ? { chapterIndex: item.chapterIndex } : undefined;
+        if (book.status === "cloud" || (!book.isSample && !book.url && book.cloudPath)) {
+          downloadCloudBookAndOpen(book, openOpts);
+        } else {
+          window.FolioReader.openBook(book, openOpts);
+        }
+      });
+    });
+
+    document.querySelectorAll("[data-hl-del]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const hid = btn.dataset.hlDel;
+        const next = getItem("highlights", []).filter((x) => x.id !== hid);
+        setItem("highlights", next);
+        renderMe();
+        toast("已删除该条划线");
+        if (window.FolioBaidu.isConnected()) queueCloudSnapshotSync();
+        openHighlightsModal();
+      });
+    });
   }
 
   function exportNotesMarkdown() {
@@ -1703,6 +1836,10 @@
     });
 
     $("btn-quick-sync").onclick = () => triggerSync();
+    const statBooksCard = $("stat-card-books");
+    if (statBooksCard) statBooksCard.onclick = () => switchTab("shelf");
+    const statHlCard = $("stat-card-highlights");
+    if (statHlCard) statHlCard.onclick = () => openHighlightsModal();
     $("cell-baidu-auth").onclick = openBaiduModal;
     $("cell-export-notes").onclick = exportNotesMarkdown;
     $("cell-default-theme").onclick = openThemePickerModal;
@@ -1717,9 +1854,23 @@
     $("modal-close").onclick = closeModal;
     $("modal-backdrop").onclick = closeModal;
     window.addEventListener("folio:baidu-changed", renderMe);
+    window.addEventListener("folio:baidu-authorized", () => {
+      closeModal();
+      renderMe();
+      setTimeout(() => triggerSync({ silent: false }), 250);
+    });
     window.addEventListener("folio:sources-changed", () => {
       renderSourceChips();
       renderMe();
+    });
+    document.addEventListener("visibilitychange", () => {
+      if (
+        document.visibilityState === "visible" &&
+        window.FolioBaidu.isConnected() &&
+        Date.now() - lastAutoSyncAt > 60000
+      ) {
+        triggerSync({ silent: true, isAutoStartup: true });
+      }
     });
   }
 
@@ -1734,6 +1885,11 @@
   refreshAll();
   const initSettings = Object.assign(window.FolioStore.defaultSettings(), getItem("settings", {}));
   setVolumePaging(initSettings.volumePaging !== false);
+
+  // 每次打开 App 自动静默比对网盘书籍与本地书架
+  if (window.FolioBaidu.isConnected()) {
+    setTimeout(() => triggerSync({ silent: true, isAutoStartup: true }), 1200);
+  }
 
   window.FolioApp = { openModal, closeModal, refreshAll, updateBookLastRead, downloadCloudBookAndOpen };
 })();
