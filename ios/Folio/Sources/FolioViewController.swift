@@ -113,8 +113,29 @@ private final class WeakScriptMessageHandler: NSObject, WKScriptMessageHandler {
     }
 }
 
+private final class FolioWebView: WKWebView {
+    var lockTopSafeArea = false
+    private(set) var stableTopInset: CGFloat = 0
+
+    override var safeAreaInsets: UIEdgeInsets {
+        let base = super.safeAreaInsets
+        if !lockTopSafeArea && base.top > 0 {
+            stableTopInset = base.top
+        }
+        if lockTopSafeArea && stableTopInset > 0 {
+            return UIEdgeInsets(
+                top: max(base.top, stableTopInset),
+                left: base.left,
+                bottom: base.bottom,
+                right: base.right
+            )
+        }
+        return base
+    }
+}
+
 final class FolioViewController: UIViewController, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler, UIDocumentPickerDelegate, UIScrollViewDelegate {
-    private var webView: WKWebView!
+    private var webView: FolioWebView!
     private let bgRunner = FolioBgWebRunner()
 
     private var lightStatusBarIcons = true
@@ -122,6 +143,7 @@ final class FolioViewController: UIViewController, WKNavigationDelegate, WKUIDel
     private var volumePagingEnabled = true
     private var isReadingImmersive = false
     private var isResettingWebScroll = false
+    private var stableTopSafeArea: CGFloat = 0
     private var volumeInterceptor: FolioVolumeKeyInterceptor?
     private var pendingTargetBookId: String = ""
     private var pageReady = false
@@ -177,6 +199,9 @@ final class FolioViewController: UIViewController, WKNavigationDelegate, WKUIDel
 
     override func viewSafeAreaInsetsDidChange() {
         super.viewSafeAreaInsetsDidChange()
+        if !statusBarHidden && view.safeAreaInsets.top > 0 {
+            stableTopSafeArea = view.safeAreaInsets.top
+        }
         resetWebViewViewport()
     }
 
@@ -185,9 +210,6 @@ final class FolioViewController: UIViewController, WKNavigationDelegate, WKUIDel
             view.frame = win.bounds
         }
         guard let wv = webView else { return }
-        if #available(iOS 15.5, *) {
-            wv.setMinimumViewportInset(.zero, maximumViewportInset: .zero)
-        }
         if wv.scrollView.contentInset != .zero {
             wv.scrollView.contentInset = .zero
         }
@@ -198,6 +220,16 @@ final class FolioViewController: UIViewController, WKNavigationDelegate, WKUIDel
             isResettingWebScroll = true
             wv.scrollView.setContentOffset(.zero, animated: false)
             isResettingWebScroll = false
+        }
+        // 防御 iPadOS 26 状态栏切换后 WebKit 主内容子视图原点被推偏
+        for sub in wv.scrollView.subviews {
+            if sub.bounds.width >= wv.bounds.width * 0.9,
+               sub.bounds.height >= wv.bounds.height * 0.8,
+               sub.frame.origin.y != 0 {
+                var f = sub.frame
+                f.origin.y = 0
+                sub.frame = f
+            }
         }
     }
 
@@ -238,7 +270,7 @@ final class FolioViewController: UIViewController, WKNavigationDelegate, WKUIDel
         ucc.addUserScript(userScript)
         cfg.userContentController = ucc
 
-        let wv = WKWebView(frame: .zero, configuration: cfg)
+        let wv = FolioWebView(frame: .zero, configuration: cfg)
         wv.translatesAutoresizingMaskIntoConstraints = false
         wv.isOpaque = false
         wv.backgroundColor = .clear
@@ -680,16 +712,41 @@ final class FolioViewController: UIViewController, WKNavigationDelegate, WKUIDel
         case "setImmersive":
             let enabled = boolVal("enabled")
             isReadingImmersive = enabled
+            let lockedTop = max(stableTopSafeArea, webView?.stableTopInset ?? 0, view.safeAreaInsets.top)
+            if !enabled && lockedTop > 0 {
+                stableTopSafeArea = lockedTop
+            }
             if statusBarHidden != enabled {
-                statusBarHidden = enabled
-                UIView.performWithoutAnimation {
-                    self.setNeedsStatusBarAppearanceUpdate()
-                    self.view.setNeedsLayout()
-                    self.view.layoutIfNeeded()
+                if enabled {
+                    // 进入阅读隐藏状态栏前锁定顶部安全区，避免 WKWebView 感知 24->0 跳变
+                    webView?.lockTopSafeArea = true
+                    statusBarHidden = true
+                    if lockedTop > 0 {
+                        additionalSafeAreaInsets = UIEdgeInsets(top: lockedTop, left: 0, bottom: 0, right: 0)
+                    }
+                    UIView.performWithoutAnimation {
+                        self.setNeedsStatusBarAppearanceUpdate()
+                        self.view.setNeedsLayout()
+                        self.view.layoutIfNeeded()
+                    }
+                } else {
+                    // 退出阅读恢复状态栏时同步撤销额外安全区，保持 WKWebView 顶部安全区恒定不变
+                    statusBarHidden = false
+                    additionalSafeAreaInsets = .zero
+                    UIView.performWithoutAnimation {
+                        self.setNeedsStatusBarAppearanceUpdate()
+                        self.view.setNeedsLayout()
+                        self.view.layoutIfNeeded()
+                    }
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+                        guard let self = self, !self.statusBarHidden else { return }
+                        self.webView?.lockTopSafeArea = false
+                        self.resetWebViewViewport()
+                    }
                 }
             }
             resetWebViewViewport()
-            for delay in [0.02, 0.12, 0.30] {
+            for delay in [0.02, 0.12, 0.32] {
                 DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
                     self?.resetWebViewViewport()
                     self?.evalJS("try{window.scrollTo(0,0);document.documentElement.scrollTop=0;document.body.scrollTop=0;}catch(e){}")
