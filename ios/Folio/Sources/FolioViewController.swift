@@ -149,6 +149,9 @@ final class FolioViewController: UIViewController, WKNavigationDelegate, WKUIDel
 
     override func viewDidLoad() {
         super.viewDidLoad()
+        edgesForExtendedLayout = .all
+        extendedLayoutIncludesOpaqueBars = true
+        view.insetsLayoutMarginsFromSafeArea = false
         view.backgroundColor = UIColor(folioHex: "#F7F6F2")
         setupWebView()
         volumeInterceptor = FolioVolumeKeyInterceptor(hostView: view) { [weak self] dir in
@@ -178,7 +181,13 @@ final class FolioViewController: UIViewController, WKNavigationDelegate, WKUIDel
     }
 
     private func resetWebViewViewport() {
+        if let win = view.window, view.frame != win.bounds {
+            view.frame = win.bounds
+        }
         guard let wv = webView else { return }
+        if #available(iOS 15.5, *) {
+            wv.setMinimumViewportInset(.zero, maximumViewportInset: .zero)
+        }
         if wv.scrollView.contentInset != .zero {
             wv.scrollView.contentInset = .zero
         }
@@ -671,10 +680,8 @@ final class FolioViewController: UIViewController, WKNavigationDelegate, WKUIDel
         case "setImmersive":
             let enabled = boolVal("enabled")
             isReadingImmersive = enabled
-            // iPadOS 26 反复隐显顶部状态栏易触发 WKWebView 整页下移，iPad 端保持状态栏常驻并依靠阅读页顶部安全区避让
-            let shouldHideBar = enabled && (UIDevice.current.userInterfaceIdiom != .pad)
-            if statusBarHidden != shouldHideBar {
-                statusBarHidden = shouldHideBar
+            if statusBarHidden != enabled {
+                statusBarHidden = enabled
                 UIView.performWithoutAnimation {
                     self.setNeedsStatusBarAppearanceUpdate()
                     self.view.setNeedsLayout()
@@ -682,12 +689,11 @@ final class FolioViewController: UIViewController, WKNavigationDelegate, WKUIDel
                 }
             }
             resetWebViewViewport()
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) { [weak self] in
-                self?.resetWebViewViewport()
-                self?.evalJS("try{window.scrollTo(0,0);document.documentElement.scrollTop=0;document.body.scrollTop=0;}catch(e){}")
-            }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.28) { [weak self] in
-                self?.resetWebViewViewport()
+            for delay in [0.02, 0.12, 0.30] {
+                DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                    self?.resetWebViewViewport()
+                    self?.evalJS("try{window.scrollTo(0,0);document.documentElement.scrollTop=0;document.body.scrollTop=0;}catch(e){}")
+                }
             }
             updateVolumePagingState()
 
