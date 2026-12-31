@@ -203,6 +203,8 @@ private final class BgDownloadTask: NSObject, WKNavigationDelegate, WKUIDelegate
     private var totalTimeoutWork: DispatchWorkItem?
     private var fallbackPollWork: DispatchWorkItem?
     private var dlProgressObs: NSKeyValueObservation?
+    private var dlBytesObs: NSKeyValueObservation?
+    private var lastCompletedUnits: Int64 = 0
     private var activeTempURL: URL?
     private var activeDownloadURL: String = ""
     private var lastPct: Int = -1
@@ -244,13 +246,9 @@ private final class BgDownloadTask: NSObject, WKNavigationDelegate, WKUIDelegate
             self.finish(status: 408, body: "", error: "获取下载流超时")
         }
         startTimeoutWork = startTO
-        DispatchQueue.main.asyncAfter(deadline: .now() + 20.0, execute: startTO)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 25.0, execute: startTO)
 
-        let totalTO = DispatchWorkItem { [weak self] in
-            self?.finish(status: 408, body: "", error: "后台网页下载超时")
-        }
-        totalTimeoutWork = totalTO
-        DispatchQueue.main.asyncAfter(deadline: .now() + 65.0, execute: totalTO)
+        resetStallWatchdog(seconds: 75.0)
 
         let fbPoll = DispatchWorkItem { [weak self] in
             self?.beginClickPolling()
@@ -344,6 +342,16 @@ private final class BgDownloadTask: NSObject, WKNavigationDelegate, WKUIDelegate
         return false
     }
 
+    private func resetStallWatchdog(seconds: Double = 75.0) {
+        totalTimeoutWork?.cancel()
+        guard !finished else { return }
+        let work = DispatchWorkItem { [weak self] in
+            self?.finish(status: 408, body: "", error: "后台网页下载长时间无响应")
+        }
+        totalTimeoutWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + seconds, execute: work)
+    }
+
     private func finish(status: Int, body: String, error: String) {
         guard !finished else { return }
         finished = true
@@ -351,6 +359,8 @@ private final class BgDownloadTask: NSObject, WKNavigationDelegate, WKUIDelegate
         pollTimer = nil
         dlProgressObs?.invalidate()
         dlProgressObs = nil
+        dlBytesObs?.invalidate()
+        dlBytesObs = nil
         startTimeoutWork?.cancel()
         totalTimeoutWork?.cancel()
         fallbackPollWork?.cancel()
@@ -399,16 +409,31 @@ private final class BgDownloadTask: NSObject, WKNavigationDelegate, WKUIDelegate
         guard !finished, !downloadStarted else { return }
         downloadStarted = true
         startTimeoutWork?.cancel()
+        resetStallWatchdog(seconds: 75.0)
         pollTimer?.invalidate()
         pollTimer = nil
         download.delegate = self
         dlProgressObs?.invalidate()
+        dlBytesObs?.invalidate()
+        lastCompletedUnits = 0
         dlProgressObs = download.progress.observe(\.fractionCompleted, options: [.new]) { [weak self] prog, _ in
-            guard let self = self, !self.finished else { return }
-            let pct = Int(max(0, min(99, prog.fractionCompleted * 100)))
-            if pct != self.lastPct {
-                self.lastPct = pct
-                self.onProgress(self.safeId, pct)
+            DispatchQueue.main.async {
+                guard let self = self, !self.finished else { return }
+                self.resetStallWatchdog(seconds: 75.0)
+                let pct = Int(max(0, min(99, prog.fractionCompleted * 100)))
+                if pct != self.lastPct {
+                    self.lastPct = pct
+                    self.onProgress(self.safeId, pct)
+                }
+            }
+        }
+        dlBytesObs = download.progress.observe(\.completedUnitCount, options: [.new]) { [weak self] prog, _ in
+            DispatchQueue.main.async {
+                guard let self = self, !self.finished else { return }
+                if prog.completedUnitCount > self.lastCompletedUnits {
+                    self.lastCompletedUnits = prog.completedUnitCount
+                    self.resetStallWatchdog(seconds: 75.0)
+                }
             }
         }
     }
@@ -479,6 +504,8 @@ private final class BgDownloadTask: NSObject, WKNavigationDelegate, WKUIDelegate
 
     private func fallbackDirectDownload(priorError: String = "下载内容不是有效的 EPUB 或 MOBI 文件") {
         guard !finished else { return }
+        // 交由原生 StreamingBookDownloader 负责活跃度看门狗，不再被网页层固定计时打断
+        totalTimeoutWork?.cancel()
         let target = activeDownloadURL.isEmpty ? dlUrl : activeDownloadURL
         guard target.hasPrefix("http://") || target.hasPrefix("https://") else {
             finish(status: 500, body: "", error: priorError)

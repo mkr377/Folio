@@ -971,6 +971,51 @@
     ]).finally(() => clearTimeout(timer));
   }
 
+  function withDownloadActivityTimeout(promise, idleMs, maxTotalMs, bookId, label) {
+    let idleTimer;
+    let totalTimer;
+    const safeId = String(bookId || "").replace(/[^a-zA-Z0-9_-]/g, "");
+    let onProgress;
+    const cleanup = () => {
+      clearTimeout(idleTimer);
+      clearTimeout(totalTimer);
+      if (onProgress) window.removeEventListener("folio:download-progress", onProgress);
+    };
+    return new Promise((resolve, reject) => {
+      const armIdle = () => {
+        clearTimeout(idleTimer);
+        idleTimer = setTimeout(() => {
+          cleanup();
+          reject(new Error((label || "下载") + "长时间无响应"));
+        }, idleMs);
+      };
+      onProgress = (e) => {
+        const d = e && e.detail;
+        if (!d) return;
+        const bid = String(d.bookId || "");
+        if (!safeId || bid === bookId || bid === safeId) {
+          armIdle();
+        }
+      };
+      window.addEventListener("folio:download-progress", onProgress);
+      armIdle();
+      totalTimer = setTimeout(() => {
+        cleanup();
+        reject(new Error((label || "下载") + "总时长超时"));
+      }, maxTotalMs);
+      Promise.resolve(promise).then(
+        (v) => {
+          cleanup();
+          resolve(v);
+        },
+        (err) => {
+          cleanup();
+          reject(err);
+        }
+      );
+    });
+  }
+
   function raceFirstSuccess(promises, errMsg) {
     return new Promise((resolve, reject) => {
       if (!promises.length) {
@@ -1392,21 +1437,29 @@
                 " dlUrl=" +
                 fallbackDl
             );
-            res = await withTimeout(
+            res = await withDownloadActivityTimeout(
               bgWebDownloadBook(cand.webUrl || "", fallbackDl, bookId),
-              68000,
+              120000,
+              3600000,
+              bookId,
               "浏览器无感下载"
             );
           } else {
             let dlUrl = cand.epubUrl;
             let dlHeaders;
             if (!dlUrl) {
-              const resolved = await withTimeout(resolveDownload(cand), 16000, "解析直链");
+              const resolved = await withTimeout(resolveDownload(cand), 20000, "解析直链");
               dlUrl = resolved.url;
               dlHeaders = resolved.headers;
             }
             console.log("autoMatchAndDownload trying src=" + srcName + " title=" + cand.title + " dlUrl=" + dlUrl);
-            res = await withTimeout(downloadFn(dlUrl, bookId, dlHeaders), 35000, "下载文件");
+            res = await withDownloadActivityTimeout(
+              downloadFn(dlUrl, bookId, dlHeaders),
+              120000,
+              3600000,
+              bookId,
+              "下载文件"
+            );
           }
           return {
             id: res.id,

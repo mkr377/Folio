@@ -1911,6 +1911,9 @@
 
   window.__folioDownloadProgress = function (bookId, pct) {
     const safePct = Math.max(0, Math.min(100, Number(pct) || 0));
+    try {
+      window.dispatchEvent(new CustomEvent("folio:download-progress", { detail: { bookId: String(bookId || ""), pct: safePct } }));
+    } catch {}
     const badge = document.querySelector(`[data-dl-badge="${bookId}"]`);
     if (badge) badge.textContent = safePct > 0 ? `${safePct}%` : "下载中";
     const listBtn = document.querySelector(`[data-dl-btn="${bookId}"]`);

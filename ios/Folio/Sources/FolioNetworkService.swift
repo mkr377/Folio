@@ -17,8 +17,8 @@ final class FolioNetworkService {
 
     private lazy var session: URLSession = {
         let cfg = URLSessionConfiguration.default
-        cfg.timeoutIntervalForRequest = 15
-        cfg.timeoutIntervalForResource = 60
+        cfg.timeoutIntervalForRequest = 30
+        cfg.timeoutIntervalForResource = 300
         cfg.httpShouldSetCookies = false
         return URLSession(configuration: cfg, delegate: noRedirectDelegate, delegateQueue: nil)
     }()
@@ -518,7 +518,7 @@ final class FolioNetworkService {
         req.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
         req.httpBody = body
 
-        let res = sendOnceSync(req, timeout: 60)
+        let res = sendOnceSync(req, timeout: 180)
         if let err = res.error { throw err }
         guard let obj = (try? JSONSerialization.jsonObject(with: res.data)) as? [String: Any] else {
             throw NSError(domain: "Baidu", code: 500, userInfo: [NSLocalizedDescriptionKey: "分片上传响应解析失败"])
@@ -718,11 +718,14 @@ final class FolioNetworkService {
 
     private func fetchRangeSlice(session: URLSession, primaryUrl: URL, fallbackUrl: URL, start: Int64, end: Int64) -> Data? {
         let expectedLen = Int(end - start + 1)
-        for attempt in 0..<3 {
-            let targetUrl = (attempt == 2) ? fallbackUrl : primaryUrl
+        for attempt in 0..<5 {
+            if attempt > 0 {
+                Thread.sleep(forTimeInterval: min(2.0, 0.5 * Double(attempt)))
+            }
+            let targetUrl = (attempt >= 3) ? fallbackUrl : primaryUrl
             var req = URLRequest(url: targetUrl)
             req.httpMethod = "GET"
-            req.timeoutInterval = 35
+            req.timeoutInterval = 45
             req.setValue(FolioConfig.baiduPanUA, forHTTPHeaderField: "User-Agent")
             req.setValue("bytes=\(start)-\(end)", forHTTPHeaderField: "Range")
 
@@ -737,7 +740,7 @@ final class FolioNetworkService {
                 sem.signal()
             }
             task.resume()
-            if sem.wait(timeout: .now() + 40) == .timedOut {
+            if sem.wait(timeout: .now() + 120) == .timedOut {
                 task.cancel()
                 continue
             }
@@ -758,8 +761,8 @@ final class FolioNetworkService {
         safeId: String,
         onProgress: @escaping (String, Int) -> Void
     ) -> URL? {
-        // 动态切片：每片 256KB ~ 1MB，切 4~32 片，最多 8 条独立 TCP 连接并发拉取
-        let idealChunk = max(Int64(256 * 1024), min(Int64(1024 * 1024), (totalSize + 7) / 8))
+        // 动态切片：每片 256KB ~ 512KB，兼顾低速限流单片不超时与 8 并发高速拉取
+        let idealChunk = max(Int64(256 * 1024), min(Int64(512 * 1024), (totalSize + 7) / 8))
         var ranges: [(Int64, Int64)] = []
         var off: Int64 = 0
         while off < totalSize {
@@ -795,10 +798,10 @@ final class FolioNetworkService {
         for _ in 0..<workerCount {
             group.enter()
             DispatchQueue.global(qos: .userInitiated).async {
-                // 每个 worker 独立 ephemeral session，避免 HTTP/2 复用单条 TCP 被节点限速
+                // 每个 worker 独立 ephemeral session，避免 HTTP/2 复用单条 TCP 被节点限速；大文件放宽总资源时长至 1 小时
                 let cfg = URLSessionConfiguration.ephemeral
-                cfg.timeoutIntervalForRequest = 25
-                cfg.timeoutIntervalForResource = 180
+                cfg.timeoutIntervalForRequest = 45
+                cfg.timeoutIntervalForResource = 3600
                 cfg.httpShouldSetCookies = false
                 let workerSession = URLSession(configuration: cfg)
                 defer {
@@ -972,6 +975,8 @@ private final class StreamDownloadTaskHelper: NSObject, URLSessionDataDelegate, 
     private let safeId: String
     private let onProgress: (String, Int) -> Void
     private let sem = DispatchSemaphore(value: 0)
+    private let activityLock = NSLock()
+    private var lastActivityTime: TimeInterval = Date().timeIntervalSince1970
     private var result = Result()
     private var expectedLength: Int64 = -1
     private var receivedBytes: Int64 = 0
@@ -985,24 +990,47 @@ private final class StreamDownloadTaskHelper: NSObject, URLSessionDataDelegate, 
         self.onProgress = onProgress
     }
 
+    private func markActivity() {
+        activityLock.lock()
+        lastActivityTime = Date().timeIntervalSince1970
+        activityLock.unlock()
+    }
+
+    private func secondsSinceLastActivity() -> TimeInterval {
+        activityLock.lock()
+        let dt = Date().timeIntervalSince1970 - lastActivityTime
+        activityLock.unlock()
+        return dt
+    }
+
     func execute(url: URL, headers: [String: String]) -> Result {
         let cfg = URLSessionConfiguration.ephemeral
-        cfg.timeoutIntervalForRequest = 20
-        cfg.timeoutIntervalForResource = 240
+        cfg.timeoutIntervalForRequest = 45
+        cfg.timeoutIntervalForResource = 3600
         cfg.httpShouldSetCookies = false
         let sess = URLSession(configuration: cfg, delegate: self, delegateQueue: nil)
         defer { sess.finishTasksAndInvalidate() }
 
         var req = URLRequest(url: url)
         req.httpMethod = "GET"
+        req.timeoutInterval = 45
         for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
 
+        let startTime = Date().timeIntervalSince1970
+        markActivity()
         let task = sess.dataTask(with: req)
         task.resume()
-        if sem.wait(timeout: .now() + 250) == .timedOut {
-            task.cancel()
-            cleanupFile()
-            result.error = "下载超时"
+        // 活跃度看门狗：只要持续收到字节就不因总时长中断（最高 60 分钟），仅连续 65 秒无数据才超时
+        while sem.wait(timeout: .now() + 5) == .timedOut {
+            let idle = secondsSinceLastActivity()
+            let elapsed = Date().timeIntervalSince1970 - startTime
+            if idle > 65 || elapsed > 3600 {
+                task.cancel()
+                _ = sem.wait(timeout: .now() + 3)
+                cleanupFile()
+                result.error = idle > 65 ? "下载长时间无响应（已超时）" : "下载总时长超出限制"
+                break
+            }
         }
         return result
     }
@@ -1021,6 +1049,7 @@ private final class StreamDownloadTaskHelper: NSObject, URLSessionDataDelegate, 
     }
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse, completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+        markActivity()
         guard let http = response as? HTTPURLResponse else {
             result.error = "无效响应"
             completionHandler(.cancel)
@@ -1051,6 +1080,7 @@ private final class StreamDownloadTaskHelper: NSObject, URLSessionDataDelegate, 
     }
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        markActivity()
         guard let fh = fileHandle else { return }
         do {
             try fh.write(contentsOf: data)

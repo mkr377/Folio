@@ -227,7 +227,7 @@ public class MainActivity extends Activity {
             conn = (HttpURLConnection) new URL(urlStr).openConnection();
             conn.setRequestMethod("POST");
             conn.setConnectTimeout(15000);
-            conn.setReadTimeout(60000);
+            conn.setReadTimeout(180000);
             conn.setDoOutput(true);
             conn.setFixedLengthStreamingMode(head.length + len + tail.length);
             conn.setRequestProperty("User-Agent", BAIDU_PAN_UA);
@@ -445,8 +445,11 @@ public class MainActivity extends Activity {
 
     private byte[] fetchBaiduRangeSlice(String primaryUrl, String fallbackUrl, long start, long end) {
         int expectedLen = (int) (end - start + 1);
-        for (int attempt = 0; attempt < 3; attempt++) {
-            String target = (attempt == 2) ? fallbackUrl : primaryUrl;
+        for (int attempt = 0; attempt < 5; attempt++) {
+            if (attempt > 0) {
+                try { Thread.sleep(Math.min(2000L, 500L * attempt)); } catch (InterruptedException ignored) {}
+            }
+            String target = (attempt >= 3) ? fallbackUrl : primaryUrl;
             HttpURLConnection c = null;
             try {
                 String cur = target;
@@ -454,7 +457,7 @@ public class MainActivity extends Activity {
                 for (int hop = 0; hop < 6; hop++) {
                     c = (HttpURLConnection) new URL(cur).openConnection();
                     c.setConnectTimeout(15000);
-                    c.setReadTimeout(35000);
+                    c.setReadTimeout(60000);
                     c.setInstanceFollowRedirects(false);
                     c.setRequestProperty("User-Agent", BAIDU_PAN_UA);
                     c.setRequestProperty("Range", "bytes=" + start + "-" + end);
@@ -531,7 +534,7 @@ public class MainActivity extends Activity {
         }
         if (!supportsRange || totalSize < 256L * 1024L) return false;
 
-        long chunkSize = Math.max(256L * 1024L, Math.min(1024L * 1024L, (totalSize + 7L) / 8L));
+        long chunkSize = Math.max(256L * 1024L, Math.min(512L * 1024L, (totalSize + 7L) / 8L));
         final List<long[]> ranges = new ArrayList<>();
         for (long off = 0; off < totalSize; ) {
             long end = Math.min(totalSize - 1, off + chunkSize - 1);
@@ -1580,8 +1583,8 @@ public class MainActivity extends Activity {
                         String finalDisp = contentDisposition;
                         for (int hop = 0; hop < 8; hop++) {
                             conn = (HttpURLConnection) new URL(currentUrl).openConnection();
-                            conn.setConnectTimeout(12000);
-                            conn.setReadTimeout(35000);
+                            conn.setConnectTimeout(15000);
+                            conn.setReadTimeout(60000);
                             conn.setInstanceFollowRedirects(false);
                             conn.setRequestProperty("User-Agent",
                                     (userAgent != null && !userAgent.isEmpty()) ? userAgent : MOBILE_CHROME_UA);
@@ -1971,15 +1974,15 @@ public class MainActivity extends Activity {
         final AtomicBoolean downloadStarted = new AtomicBoolean(false);
         final Handler handler = new Handler(Looper.getMainLooper());
 
-        // 阶段 1 超时：20 秒内若仍未触发文件流下载，快速失败切下一候选
+        // 阶段 1 超时：25 秒内若仍未触发文件流下载，快速失败切下一候选
         final Runnable startTimeoutTask = () -> {
             if (!downloadStarted.get() && finished.compareAndSet(false, true)) {
-                Log.d("FolioZlib", "bgWebDownload start-timeout (20s) pageUrl=" + pageUrl + " cur=" + bg.getUrl() + " title=" + bg.getTitle());
+                Log.d("FolioZlib", "bgWebDownload start-timeout (25s) pageUrl=" + pageUrl + " cur=" + bg.getUrl() + " title=" + bg.getTitle());
                 destroyHiddenWebView(bg);
                 notifyJsHttp(reqId, 408, "", "获取下载流超时");
             }
         };
-        // 阶段 2 总超时：已触发文件流后的最大传输时间（65 秒）
+        // 阶段 2 兜底超时：未触发原生流前的等待上限；进入原生流下载后改由 60s 读活跃超时保障大文件不断流
         final Runnable timeoutTask = () -> {
             if (finished.compareAndSet(false, true)) {
                 Log.d("FolioZlib", "bgWebDownload total-timeout pageUrl=" + pageUrl + " started=" + downloadStarted.get());
@@ -1987,12 +1990,15 @@ public class MainActivity extends Activity {
                 notifyJsHttp(reqId, 408, "", "后台网页下载超时");
             }
         };
-        handler.postDelayed(startTimeoutTask, 20000);
-        handler.postDelayed(timeoutTask, 65000);
+        handler.postDelayed(startTimeoutTask, 25000);
+        handler.postDelayed(timeoutTask, 90000);
 
         bg.setDownloadListener((url, userAgent, contentDisposition, mimetype, contentLength) -> {
             if (finished.get() || !downloadStarted.compareAndSet(false, true)) return;
             handler.removeCallbacks(startTimeoutTask);
+            // 已触发文件流下载，放宽总上限至 60 分钟（由单次 readTimeout 60s 检测真正卡死）
+            handler.removeCallbacks(timeoutTask);
+            handler.postDelayed(timeoutTask, 3600000);
             Log.d("FolioZlib", "bgWebDownload onDownloadStart url=" + url + " mime=" + mimetype + " len=" + contentLength);
             final String cookie = CookieManager.getInstance().getCookie(url);
             final String ref = bg.getUrl() != null ? bg.getUrl() : pageUrl;
@@ -2005,8 +2011,8 @@ public class MainActivity extends Activity {
                     int code = 0;
                     for (int hop = 0; hop < 6; hop++) {
                         conn = (HttpURLConnection) new URL(currentUrl).openConnection();
-                        conn.setConnectTimeout(10000);
-                        conn.setReadTimeout(40000);
+                        conn.setConnectTimeout(15000);
+                        conn.setReadTimeout(60000);
                         conn.setInstanceFollowRedirects(false);
                         conn.setRequestProperty("User-Agent", userAgent != null ? userAgent : MOBILE_CHROME_UA);
                         if (ref != null && !ref.isEmpty()) conn.setRequestProperty("Referer", ref);
