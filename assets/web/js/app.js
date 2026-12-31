@@ -30,22 +30,19 @@
   let currentDoubanBoard = "bestseller";
   let discoverInitialized = false;
 
+  function isLegacySampleBook(b) {
+    return !!(b && (b.isSample || b.id === "sample_renjian"));
+  }
+
   function getBooks() {
     let books = getItem("books", null);
     if (!books || !Array.isArray(books)) {
-      const s = window.FolioSample.SAMPLE_BOOK;
-      books = [
-        {
-          id: s.id,
-          title: s.title,
-          author: s.author,
-          cover: "",
-          isSample: true,
-          addedAt: s.addedAt,
-          lastReadAt: s.lastReadAt,
-          progress: 0,
-        },
-      ];
+      books = [];
+      setItem("books", books);
+      return books;
+    }
+    if (books.some(isLegacySampleBook)) {
+      books = books.filter((b) => !isLegacySampleBook(b));
       setItem("books", books);
     }
     return books;
@@ -163,8 +160,8 @@
   function isShelfVisible(b) {
     return !!(
       b &&
-      (b.isSample ||
-        b.status === "cloud" ||
+      !isLegacySampleBook(b) &&
+      (b.status === "cloud" ||
         b.status === "cloud_downloading" ||
         (b.url && b.status !== "failed" && b.status !== "downloading"))
     );
@@ -1403,15 +1400,14 @@
 
   function applyMergedBooksToShelf(mergedBooks) {
     const current = getBooks();
-    const samples = current.filter((b) => b && b.isSample);
     const localById = new Map();
     current.forEach((b) => {
-      if (b && b.id && !b.isSample) localById.set(b.id, b);
+      if (b && b.id && !isLegacySampleBook(b)) localById.set(b.id, b);
     });
     const combined = [];
     const seen = new Set();
     (mergedBooks || []).forEach((rb) => {
-      if (!rb || !rb.id || seen.has(rb.id)) return;
+      if (!rb || !rb.id || isLegacySampleBook(rb) || seen.has(rb.id)) return;
       seen.add(rb.id);
       const lb = localById.get(rb.id);
       combined.push(
@@ -1424,12 +1420,12 @@
       );
     });
     current.forEach((lb) => {
-      if (!lb || lb.isSample || seen.has(lb.id)) return;
+      if (!lb || isLegacySampleBook(lb) || seen.has(lb.id)) return;
       if (lb.status === "downloading" || lb.status === "cloud_downloading") {
         combined.push(lb);
       }
     });
-    const reconciled = reconcileShelfWithLocalFiles([...combined, ...samples]);
+    const reconciled = reconcileShelfWithLocalFiles(combined);
     saveBooks(reconciled);
     return reconciled;
   }

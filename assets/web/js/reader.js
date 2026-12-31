@@ -362,9 +362,7 @@
   async function openBook(bookMeta, opts) {
     try {
       let epub;
-      if (bookMeta.isSample) {
-        epub = window.FolioSample.openSampleBook();
-      } else if (bookMeta.url) {
+      if (bookMeta && bookMeta.url) {
         epub = await window.FolioEpub.openEpubFromUrl(bookMeta.url);
       } else {
         throw new Error("未找到书籍文件地址");

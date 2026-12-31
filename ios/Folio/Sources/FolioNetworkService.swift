@@ -716,14 +716,11 @@ final class FolioNetworkService {
         return nil
     }
 
-    private func fetchRangeSlice(session: URLSession, primaryUrl: URL, fallbackUrl: URL, start: Int64, end: Int64) -> Data? {
+    private func fetchRangeSliceOnce(session: URLSession, startUrl: URL, start: Int64, end: Int64) -> (data: Data?, status: Int) {
         let expectedLen = Int(end - start + 1)
-        for attempt in 0..<5 {
-            if attempt > 0 {
-                Thread.sleep(forTimeInterval: min(2.0, 0.5 * Double(attempt)))
-            }
-            let targetUrl = (attempt >= 3) ? fallbackUrl : primaryUrl
-            var req = URLRequest(url: targetUrl)
+        var currentUrl = startUrl
+        for _ in 0..<6 {
+            var req = URLRequest(url: currentUrl)
             req.httpMethod = "GET"
             req.timeoutInterval = 45
             req.setValue(FolioConfig.baiduPanUA, forHTTPHeaderField: "User-Agent")
@@ -731,38 +728,49 @@ final class FolioNetworkService {
 
             let sem = DispatchSemaphore(value: 0)
             var outData: Data?
-            var statusCode = 0
+            var outResp: HTTPURLResponse?
             let task = session.dataTask(with: req) { data, resp, err in
                 if err == nil, let http = resp as? HTTPURLResponse {
-                    statusCode = http.statusCode
+                    outResp = http
                     outData = data
                 }
                 sem.signal()
             }
             task.resume()
-            if sem.wait(timeout: .now() + 120) == .timedOut {
+            if sem.wait(timeout: .now() + 90) == .timedOut {
                 task.cancel()
+                return (nil, 408)
+            }
+            guard let http = outResp else { return (nil, 0) }
+            let code = http.statusCode
+            if (300..<400).contains(code),
+               let loc = http.value(forHTTPHeaderField: "Location"), !loc.isEmpty,
+               let next = URL(string: loc, relativeTo: currentUrl)?.absoluteURL,
+               next.absoluteString != currentUrl.absoluteString {
+                currentUrl = next
                 continue
             }
-            if statusCode == 206, let d = outData, d.count == expectedLen {
-                return d
+            if code == 206, let d = outData, d.count == expectedLen {
+                return (d, 206)
             }
-            if statusCode == 200, start == 0, let d = outData, d.count >= expectedLen {
-                return d.prefix(expectedLen)
+            if code == 200, start == 0, let d = outData, d.count >= expectedLen {
+                return (d.prefix(expectedLen), 200)
             }
+            return (nil, code)
         }
-        return nil
+        return (nil, 0)
     }
 
     private func parallelRangeDownloadBaidu(
         primaryUrl: URL,
-        fallbackUrl: URL,
+        fallbackUrlStr: String,
         totalSize: Int64,
         safeId: String,
+        refreshDlink: @escaping () -> String?,
         onProgress: @escaping (String, Int) -> Void
     ) -> URL? {
-        // 动态切片：每片 256KB ~ 512KB，兼顾低速限流单片不超时与 8 并发高速拉取
-        let idealChunk = max(Int64(256 * 1024), min(Int64(512 * 1024), (totalSize + 7) / 8))
+        // 动态切片：每片 256KB ~ 512KB，最多 4 并发（大幅降低百度网盘大文件并发限流概率）
+        let idealChunk = max(Int64(256 * 1024), min(Int64(512 * 1024), (totalSize + 3) / 4))
         var ranges: [(Int64, Int64)] = []
         var off: Int64 = 0
         while off < totalSize {
@@ -770,7 +778,7 @@ final class FolioNetworkService {
             ranges.append((off, end))
             off = end + 1
         }
-        let workerCount = min(8, ranges.count)
+        let workerCount = min(4, ranges.count)
         guard workerCount >= 2 else { return nil }
 
         let tmp = FolioStorage.shared.booksDir.appendingPathComponent("\(safeId)_\(UUID().uuidString.prefix(6)).part")
@@ -789,21 +797,92 @@ final class FolioNetworkService {
 
         let stateLock = NSLock()
         let writeLock = NSLock()
+        let urlLock = NSLock()
+        var activeUrl: URL = primaryUrl
+        var activeDlinkStr: String = fallbackUrlStr
+        var lastRefreshTs: TimeInterval = 0
+
+        let getActiveUrl: () -> URL = {
+            urlLock.lock()
+            let u = activeUrl
+            urlLock.unlock()
+            return u
+        }
+
+        let tryRefreshDirectUrl: (Bool) -> URL = { forceNewDlink in
+            urlLock.lock()
+            let now = Date().timeIntervalSince1970
+            if now - lastRefreshTs < 4.0 && !forceNewDlink {
+                let u = activeUrl
+                urlLock.unlock()
+                return u
+            }
+            lastRefreshTs = now
+            var dlStr = activeDlinkStr
+            urlLock.unlock()
+
+            if forceNewDlink, let fresh = refreshDlink(), !fresh.isEmpty {
+                dlStr = fresh
+                urlLock.lock()
+                activeDlinkStr = fresh
+                urlLock.unlock()
+            }
+            if let probed = self.probeBaiduDirectUrlAndRange(initialUrlStr: dlStr, hintedSize: totalSize),
+               probed.supportsRange {
+                urlLock.lock()
+                activeUrl = probed.finalUrl
+                let u = activeUrl
+                urlLock.unlock()
+                return u
+            }
+            return getActiveUrl()
+        }
+
+        var completed = Array(repeating: false, count: ranges.count)
         var nextIdx = 0
         var downloadedBytes: Int64 = 0
         var lastPct = -1
-        var failed = false
+        var throttleHits = 0
+        var stopParallel = false
 
+        let writeSlice: (Int, Int64, Data) -> Bool = { idx, startOffset, slice in
+            var writeOk = false
+            writeLock.lock()
+            do {
+                try fh.seek(toFileOffset: UInt64(startOffset))
+                try fh.write(contentsOf: slice)
+                writeOk = true
+            } catch {
+                writeOk = false
+            }
+            writeLock.unlock()
+            if !writeOk { return false }
+
+            stateLock.lock()
+            if !completed[idx] {
+                completed[idx] = true
+                downloadedBytes += Int64(slice.count)
+            }
+            let pct = min(99, Int((downloadedBytes * 100) / totalSize))
+            let emit = pct != lastPct
+            if emit { lastPct = pct }
+            stateLock.unlock()
+            if emit {
+                onProgress(safeId, pct)
+            }
+            return true
+        }
+
+        // 阶段 1：4 并发拉取（单/多片失败绝不销毁已下内容，触发限流时平滑转入单连接补洞）
         let group = DispatchGroup()
         for _ in 0..<workerCount {
             group.enter()
             DispatchQueue.global(qos: .userInitiated).async {
-                // 每个 worker 独立 ephemeral session，避免 HTTP/2 复用单条 TCP 被节点限速；大文件放宽总资源时长至 1 小时
                 let cfg = URLSessionConfiguration.ephemeral
                 cfg.timeoutIntervalForRequest = 45
                 cfg.timeoutIntervalForResource = 3600
                 cfg.httpShouldSetCookies = false
-                let workerSession = URLSession(configuration: cfg)
+                let workerSession = URLSession(configuration: cfg, delegate: self.noRedirectDelegate, delegateQueue: nil)
                 defer {
                     workerSession.finishTasksAndInvalidate()
                     group.leave()
@@ -811,7 +890,7 @@ final class FolioNetworkService {
 
                 while true {
                     stateLock.lock()
-                    if failed || nextIdx >= ranges.count {
+                    if stopParallel || nextIdx >= ranges.count {
                         stateLock.unlock()
                         return
                     }
@@ -820,48 +899,81 @@ final class FolioNetworkService {
                     stateLock.unlock()
 
                     let (s, e) = ranges[myIdx]
-                    guard let slice = self.fetchRangeSlice(session: workerSession, primaryUrl: primaryUrl, fallbackUrl: fallbackUrl, start: s, end: e) else {
+                    var got: Data?
+                    for attempt in 0..<3 {
+                        if attempt > 0 {
+                            Thread.sleep(forTimeInterval: 0.7 * Double(attempt))
+                        }
+                        let target = (attempt == 2) ? tryRefreshDirectUrl(false) : getActiveUrl()
+                        let res = self.fetchRangeSliceOnce(session: workerSession, startUrl: target, start: s, end: e)
+                        if let d = res.data {
+                            got = d
+                            break
+                        }
+                        if res.status == 403 || res.status == 429 || res.status == 503 {
+                            _ = tryRefreshDirectUrl(res.status == 403)
+                        }
+                    }
+
+                    if let slice = got {
+                        if !writeSlice(myIdx, s, slice) {
+                            stateLock.lock()
+                            stopParallel = true
+                            stateLock.unlock()
+                            return
+                        }
+                    } else {
+                        // 记录限流/失败次数，超过阈值暂停并发，保留已下载数据转单连接断点补洞
                         stateLock.lock()
-                        failed = true
+                        throttleHits += 1
+                        if throttleHits >= 2 {
+                            stopParallel = true
+                        }
                         stateLock.unlock()
-                        return
-                    }
-
-                    var writeOk = false
-                    writeLock.lock()
-                    do {
-                        try fh.seek(toFileOffset: UInt64(s))
-                        try fh.write(contentsOf: slice)
-                        writeOk = true
-                    } catch {
-                        writeOk = false
-                    }
-                    writeLock.unlock()
-
-                    if !writeOk {
-                        stateLock.lock()
-                        failed = true
-                        stateLock.unlock()
-                        return
-                    }
-
-                    stateLock.lock()
-                    downloadedBytes += Int64(slice.count)
-                    let pct = min(99, Int((downloadedBytes * 100) / totalSize))
-                    let emit = pct != lastPct
-                    if emit { lastPct = pct }
-                    stateLock.unlock()
-                    if emit {
-                        onProgress(safeId, pct)
                     }
                 }
             }
         }
-
         group.wait()
-        try? fh.close()
 
-        if failed || downloadedBytes < totalSize {
+        // 阶段 2：单连接断点补洞（只补未完成的缺失分片，绝不退回 0% 重下）
+        var missingIndices: [Int] = []
+        for i in 0..<ranges.count where !completed[i] {
+            missingIndices.append(i)
+        }
+        if !missingIndices.isEmpty {
+            let cfg = URLSessionConfiguration.ephemeral
+            cfg.timeoutIntervalForRequest = 45
+            cfg.timeoutIntervalForResource = 3600
+            cfg.httpShouldSetCookies = false
+            let rescueSession = URLSession(configuration: cfg, delegate: self.noRedirectDelegate, delegateQueue: nil)
+            defer { rescueSession.finishTasksAndInvalidate() }
+
+            _ = tryRefreshDirectUrl(true)
+            for idx in missingIndices {
+                let (s, e) = ranges[idx]
+                var got: Data?
+                for attempt in 0..<6 {
+                    if attempt > 0 {
+                        Thread.sleep(forTimeInterval: min(4.0, 0.9 * Double(attempt)))
+                    }
+                    let target = (attempt == 2 || attempt == 4) ? tryRefreshDirectUrl(attempt >= 4) : getActiveUrl()
+                    let res = self.fetchRangeSliceOnce(session: rescueSession, startUrl: target, start: s, end: e)
+                    if let d = res.data {
+                        got = d
+                        break
+                    }
+                }
+                guard let slice = got, writeSlice(idx, s, slice) else {
+                    try? fh.close()
+                    try? FileManager.default.removeItem(at: tmp)
+                    return nil
+                }
+            }
+        }
+
+        try? fh.close()
+        if downloadedBytes < totalSize {
             try? FileManager.default.removeItem(at: tmp)
             return nil
         }
@@ -915,16 +1027,28 @@ final class FolioNetworkService {
                 let hintedSize = (firstMeta["size"] as? NSNumber)?.int64Value ?? 0
                 let dlUrlStr = dlink + (dlink.contains("?") ? "&" : "?") + "access_token=\(encToken)"
 
-                // 优先尝试 8 并发 Range 分片高速下载（对 >= 256KB 文件）
-                if let fallbackUrl = URL(string: dlUrlStr),
-                   let probe = self.probeBaiduDirectUrlAndRange(initialUrlStr: dlUrlStr, hintedSize: hintedSize),
+                let fetchFreshDlink: () -> String? = {
+                    guard let freshMeta = try? self.baiduGetJson(
+                        urlStr: "https://pan.baidu.com/rest/2.0/xpan/multimedia?method=filemetas&fsids=\(Self.urlEncode("[\(fsId)]"))&dlink=1&access_token=\(encToken)"
+                    ),
+                    (freshMeta["errno"] as? Int) == 0,
+                    let list = freshMeta["list"] as? [[String: Any]],
+                    let dl = list.first?["dlink"] as? String, !dl.isEmpty else {
+                        return nil
+                    }
+                    return dl + (dl.contains("?") ? "&" : "?") + "access_token=\(encToken)"
+                }
+
+                // 优先尝试 4 并发 Range 分片 + 断点补洞下载（对 >= 256KB 文件）
+                if let probe = self.probeBaiduDirectUrlAndRange(initialUrlStr: dlUrlStr, hintedSize: hintedSize),
                    probe.supportsRange,
                    probe.totalSize >= 256 * 1024,
                    let tmpFile = self.parallelRangeDownloadBaidu(
                         primaryUrl: probe.finalUrl,
-                        fallbackUrl: fallbackUrl,
+                        fallbackUrlStr: dlUrlStr,
                         totalSize: probe.totalSize,
                         safeId: safeId,
+                        refreshDlink: fetchFreshDlink,
                         onProgress: onProgress
                    ) {
                     if let detected = FolioStorage.detectBookExtension(at: tmpFile) {
