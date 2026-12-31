@@ -429,12 +429,25 @@
       state.epub = null;
       state.open = false;
       const overlay = $("reader-overlay");
+      const article = $("reader-article");
       overlay.classList.add("hidden");
       overlay.classList.remove("closing-up");
+      if (article) article.innerHTML = "";
       resetDragStyles();
       $("selection-popover").classList.add("hidden");
       setImmersive(false);
       setThemeColors("#F7F6F2", "#FFFFFF", true);
+      const resetRootScroll = () => {
+        try {
+          window.scrollTo(0, 0);
+          document.documentElement.scrollTop = 0;
+          document.body.scrollTop = 0;
+        } catch {}
+      };
+      resetRootScroll();
+      requestAnimationFrame(resetRootScroll);
+      setTimeout(resetRootScroll, 120);
+      setTimeout(resetRootScroll, 300);
       if (window.FolioApp) window.FolioApp.refreshAll();
     };
     if (withSwipeUp) {
@@ -838,6 +851,7 @@
         }
       }
       if (state.dragAxis === "y" && !state.controlsVisible) {
+        if (e.cancelable) e.preventDefault();
         state.dragY = dy;
         if (dy > 0) {
           // 仅在下拉书签期间将底层切换为灰色，防止左右翻页时漏灰
@@ -855,7 +869,7 @@
           overlay.style.transform = `translateY(${dy}px)`;
         }
       }
-    }, { passive: true });
+    }, { passive: false });
 
     vp.addEventListener("touchend", (e) => {
       if (!state.open || state.drawerOpen || state.sheetOpen || state.closing) return;

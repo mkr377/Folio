@@ -77,7 +77,7 @@
     if (book.cover) {
       const bg = coverGradient(book.id || book.title);
       const src = resolveCoverSrc(book.cover);
-      return `<img src="${escapeHtml(src)}" alt="" loading="lazy" onerror="this.style.display='none';this.nextElementSibling.style.display='flex';" /><div class="gen-cover" style="background:${bg};display:none;">
+      return `<img src="${escapeHtml(src)}" alt="" draggable="false" loading="lazy" onerror="this.style.display='none';this.nextElementSibling.style.display='flex';" /><div class="gen-cover" style="background:${bg};display:none;">
       <div class="gen-cover-title">${escapeHtml(book.title)}</div>
       <div class="gen-cover-author">${escapeHtml(book.author || "佚名")}</div>
     </div>`;
@@ -110,27 +110,37 @@
     }
   }
 
+  function safeBookId(id) {
+    return String(id || "").replace(/[^a-zA-Z0-9_-]/g, "");
+  }
+
   function reconcileShelfWithLocalFiles(inputBooks) {
     const list = Array.isArray(inputBooks) ? inputBooks.slice() : getBooks();
     if (!window.FolioStore.isNative) return list;
     const locals = listLocalBooks();
     const localMap = new Map();
     locals.forEach((f) => {
-      if (f && f.id) localMap.set(f.id, f);
+      if (f && f.id) {
+        localMap.set(f.id, f);
+        const sid = safeBookId(f.id);
+        if (sid) localMap.set(sid, f);
+      }
     });
     let changed = false;
     const next = list.map((b) => {
       if (!b || b.isSample) return b;
       if (b.status === "downloading" || b.status === "cloud_downloading") return b;
-      const loc = localMap.get(b.id);
+      const loc = localMap.get(b.id) || localMap.get(safeBookId(b.id));
       if (loc) {
         const fmt = loc.format || b.format || "epub";
-        if (b.url !== loc.url || b.status !== "ready" || b.format !== fmt) {
+        const hasCloud = !!b.cloudPath;
+        if (b.url !== loc.url || b.status !== "ready" || b.format !== fmt || (hasCloud && !b.cloudSynced)) {
           changed = true;
           return Object.assign({}, b, {
             url: loc.url,
             format: fmt,
             fileSize: loc.size || b.fileSize || 0,
+            cloudSynced: hasCloud ? true : !!b.cloudSynced,
             status: "ready",
             errorMsg: "",
           });
@@ -138,9 +148,9 @@
         return b;
       }
       if (b.cloudPath) {
-        if (b.status !== "cloud" || b.url) {
+        if (b.status !== "cloud" || b.url || !b.cloudSynced) {
           changed = true;
-          return Object.assign({}, b, { url: "", status: "cloud", errorMsg: "" });
+          return Object.assign({}, b, { url: "", status: "cloud", cloudSynced: true, errorMsg: "" });
         }
         return b;
       }
@@ -211,21 +221,65 @@
       if (!meta) return;
       let pressTimer = null;
       let longPressed = false;
-      card.addEventListener("touchstart", () => {
+      let startX = 0;
+      let startY = 0;
+      const cancelPress = () => {
+        if (pressTimer) {
+          clearTimeout(pressTimer);
+          pressTimer = null;
+        }
+      };
+      card.addEventListener("touchstart", (e) => {
+        if (e.touches && e.touches.length > 1) {
+          cancelPress();
+          return;
+        }
         longPressed = false;
+        const t = e.touches && e.touches[0];
+        startX = t ? t.clientX : 0;
+        startY = t ? t.clientY : 0;
+        cancelPress();
         pressTimer = setTimeout(() => {
+          pressTimer = null;
           longPressed = true;
+          try {
+            const sel = window.getSelection && window.getSelection();
+            if (sel && sel.removeAllRanges) sel.removeAllRanges();
+          } catch {}
           openBookActionModal(meta);
-        }, 520);
+        }, 430);
       }, { passive: true });
-      card.addEventListener("touchend", () => clearTimeout(pressTimer), { passive: true });
-      card.addEventListener("touchmove", () => clearTimeout(pressTimer), { passive: true });
+      card.addEventListener("touchmove", (e) => {
+        if (!pressTimer) return;
+        const t = e.touches && e.touches[0];
+        if (!t) return;
+        if (Math.hypot(t.clientX - startX, t.clientY - startY) > 10) {
+          cancelPress();
+        }
+      }, { passive: true });
+      card.addEventListener("touchend", () => {
+        cancelPress();
+        if (longPressed) {
+          setTimeout(() => {
+            longPressed = false;
+          }, 350);
+        }
+      }, { passive: true });
+      card.addEventListener("touchcancel", () => {
+        cancelPress();
+        longPressed = false;
+      }, { passive: true });
+      card.addEventListener("dragstart", (e) => e.preventDefault());
+      card.addEventListener("selectstart", (e) => e.preventDefault());
       card.addEventListener("contextmenu", (e) => {
         e.preventDefault();
-        openBookActionModal(meta);
+        if (!longPressed) openBookActionModal(meta);
       });
-      card.addEventListener("click", () => {
-        if (longPressed) return;
+      card.addEventListener("click", (e) => {
+        if (longPressed) {
+          e.preventDefault();
+          return;
+        }
         const latest = getBooks().find((x) => x.id === meta.id) || meta;
         if (latest.status === "downloading") {
           toast("正在后台无感下载，请稍候…");
@@ -275,6 +329,8 @@
               url: res.url,
               format: res.format || b.format || "epub",
               fileSize: res.size || b.fileSize || 0,
+              cloudPath: b.cloudPath || meta.cloudPath || "",
+              cloudSynced: true,
               status: "ready",
               errorMsg: "",
               lastReadAt: Date.now(),
@@ -355,18 +411,48 @@
   }
 
   function openBookActionModal(meta) {
+    reconcileShelfWithLocalFiles();
     const latest = getBooks().find((x) => x.id === meta.id) || meta;
-    const isCloud = latest.status === "cloud" || (!latest.isSample && !latest.url && !!latest.cloudPath);
-    const fmtLabel = (latest.format || (String(latest.url || "").endsWith(".mobi") ? "mobi" : "epub")).toUpperCase();
+    const diskMatch =
+      !latest.isSample && window.FolioStore.isNative
+        ? listLocalBooks().find(
+            (f) => f && (f.id === latest.id || safeBookId(f.id) === safeBookId(latest.id))
+          )
+        : null;
+    const hasLocalFile = !latest.isSample && (!!latest.url || !!diskMatch);
+    const hasCloudBackup = !latest.isSample && !!latest.cloudPath;
+    const isCloud = !hasLocalFile && hasCloudBackup;
+    const fmtLabel = (latest.format || (String(latest.url || (diskMatch && diskMatch.url) || "").endsWith(".mobi") ? "mobi" : "epub")).toUpperCase();
     const cloudLabel = latest.isSample
       ? "内置示例书"
       : isCloud
       ? "仅在百度网盘（点击下载到本地）"
-      : latest.cloudSynced && latest.cloudPath
-      ? "已备份到百度网盘"
-      : "仅存本机";
-    const canManualBackup = !latest.isSample && !!latest.url && window.FolioBaidu.isConnected() && !latest.cloudSynced;
-    const canClearCache = !latest.isSample && !!latest.url && !isCloud && !!latest.cloudPath && !!latest.cloudSynced;
+      : hasCloudBackup
+      ? "已备份到百度网盘（本机已下载）"
+      : "仅存本机（尚未备份到网盘）";
+    const baiduConnected = window.FolioBaidu.isConnected();
+    const canManualBackup = hasLocalFile && baiduConnected && !hasCloudBackup;
+    const canClearCache = hasLocalFile && hasCloudBackup;
+    const canBackupAndClear = hasLocalFile && !hasCloudBackup && baiduConnected;
+
+    const clearLocalAndKeepShell = (cloudPathOverride) => {
+      deleteLocalBook(latest.id);
+      saveBooks(
+        getBooks().map((x) =>
+          x.id === latest.id
+            ? Object.assign({}, x, {
+                url: "",
+                status: "cloud",
+                cloudPath: cloudPathOverride || x.cloudPath || latest.cloudPath || "",
+                cloudSynced: true,
+              })
+            : x
+        )
+      );
+      renderShelf();
+      renderMe();
+      toast("已清理本地文件，保留云端空壳");
+    };
 
     openModal(
       latest.title,
@@ -376,7 +462,8 @@
          <button id="bm-del" class="btn-block danger">移出书架</button>
        </div>
        ${canManualBackup ? `<div class="btn-row"><button id="bm-backup" class="btn-block">备份到百度网盘</button></div>` : ""}
-       ${canClearCache ? `<div class="btn-row"><button id="bm-clear-cache" class="btn-block">清理本地文件（保留云端空壳）</button></div>` : ""}`
+       ${canClearCache ? `<div class="btn-row"><button id="bm-clear-cache" class="btn-block">清理本地文件（保留云端空壳）</button></div>` : ""}
+       ${canBackupAndClear ? `<div class="btn-row"><button id="bm-backup-clear" class="btn-block">备份并清理本地文件</button></div>` : ""}`
     );
     $("bm-read").onclick = () => {
       closeModal();
@@ -393,15 +480,20 @@
     const clearBtn = $("bm-clear-cache");
     if (clearBtn) {
       clearBtn.onclick = () => {
-        deleteLocalBook(latest.id);
-        saveBooks(
-          getBooks().map((x) =>
-            x.id === latest.id ? Object.assign({}, x, { url: "", status: "cloud" }) : x
-          )
-        );
         closeModal();
-        renderShelf();
-        toast("已清理本地文件，保留云端空壳");
+        clearLocalAndKeepShell();
+      };
+    }
+    const backupClearBtn = $("bm-backup-clear");
+    if (backupClearBtn) {
+      backupClearBtn.onclick = async () => {
+        closeModal();
+        const ok = await backupBookToBaiduAsync(latest.id, { silent: false });
+        if (!ok) return;
+        const refreshed = getBooks().find((x) => x.id === latest.id);
+        if (refreshed && refreshed.cloudPath) {
+          clearLocalAndKeepShell(refreshed.cloudPath);
+        }
       };
     }
     $("bm-del").onclick = () => {
@@ -1419,7 +1511,7 @@
         if (remoteBookMap instanceof Map) {
           const checked = getBooks().map((b) => {
             if (!b || b.isSample) return b;
-            const hit = remoteBookMap.get(b.id);
+            const hit = remoteBookMap.get(b.id) || remoteBookMap.get(safeBookId(b.id));
             if (hit) {
               if (!b.cloudSynced || b.cloudPath !== hit.path) {
                 return Object.assign({}, b, {
@@ -1489,7 +1581,25 @@
       setItem("bookmarks", res.merged.bookmarks);
       setItem("highlights", res.merged.highlights);
       setItem("readMinutes", res.merged.readMinutes);
-      const finalBooks = applyMergedBooksToShelf(res.merged.books || []);
+      let finalBooks = applyMergedBooksToShelf(res.merged.books || []);
+      if (remoteBookMap instanceof Map) {
+        let aligned = false;
+        finalBooks = finalBooks.map((b) => {
+          if (!b || b.isSample) return b;
+          const hit = remoteBookMap.get(b.id) || remoteBookMap.get(safeBookId(b.id));
+          if (hit && (!b.cloudSynced || b.cloudPath !== hit.path)) {
+            aligned = true;
+            return Object.assign({}, b, {
+              cloudSynced: true,
+              cloudPath: hit.path,
+              format: b.format || hit.format,
+              fileSize: b.fileSize || hit.size || 0,
+            });
+          }
+          return b;
+        });
+        if (aligned) saveBooks(finalBooks);
+      }
       const cloudShells = finalBooks.filter((b) => b.status === "cloud").length;
       const addedFromCloud = finalBooks.filter((b) => b && !b.isSample && !beforeShelfIds.has(b.id)).length;
       renderShelf();
@@ -1871,6 +1981,18 @@
       ) {
         triggerSync({ silent: true, isAutoStartup: true });
       }
+    });
+
+    const isSelectableTarget = (node) => {
+      const el = node && node.nodeType === 1 ? node : node && node.parentElement;
+      if (!el || !el.closest) return false;
+      return !!el.closest("input, textarea, [contenteditable='true'], .reader-article");
+    };
+    document.addEventListener("selectstart", (e) => {
+      if (!isSelectableTarget(e.target)) e.preventDefault();
+    });
+    document.addEventListener("dragstart", (e) => {
+      if (!isSelectableTarget(e.target)) e.preventDefault();
     });
   }
 

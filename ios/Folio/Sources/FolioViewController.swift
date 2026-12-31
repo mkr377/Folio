@@ -113,7 +113,7 @@ private final class WeakScriptMessageHandler: NSObject, WKScriptMessageHandler {
     }
 }
 
-final class FolioViewController: UIViewController, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler, UIDocumentPickerDelegate {
+final class FolioViewController: UIViewController, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler, UIDocumentPickerDelegate, UIScrollViewDelegate {
     private var webView: WKWebView!
     private let bgRunner = FolioBgWebRunner()
 
@@ -121,6 +121,7 @@ final class FolioViewController: UIViewController, WKNavigationDelegate, WKUIDel
     private var statusBarHidden = false
     private var volumePagingEnabled = true
     private var isReadingImmersive = false
+    private var isResettingWebScroll = false
     private var volumeInterceptor: FolioVolumeKeyInterceptor?
     private var pendingTargetBookId: String = ""
     private var pageReady = false
@@ -166,6 +167,45 @@ final class FolioViewController: UIViewController, WKNavigationDelegate, WKUIDel
         }
     }
 
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        resetWebViewViewport()
+    }
+
+    override func viewSafeAreaInsetsDidChange() {
+        super.viewSafeAreaInsetsDidChange()
+        resetWebViewViewport()
+    }
+
+    private func resetWebViewViewport() {
+        guard let wv = webView else { return }
+        if wv.scrollView.contentInset != .zero {
+            wv.scrollView.contentInset = .zero
+        }
+        if wv.scrollView.scrollIndicatorInsets != .zero {
+            wv.scrollView.scrollIndicatorInsets = .zero
+        }
+        if wv.scrollView.contentOffset != .zero && !isResettingWebScroll {
+            isResettingWebScroll = true
+            wv.scrollView.setContentOffset(.zero, animated: false)
+            isResettingWebScroll = false
+        }
+    }
+
+    func scrollViewDidScroll(_ scrollView: UIScrollView) {
+        guard let wv = webView, scrollView === wv.scrollView else { return }
+        if scrollView.contentOffset != .zero && !isResettingWebScroll {
+            isResettingWebScroll = true
+            scrollView.setContentOffset(.zero, animated: false)
+            isResettingWebScroll = false
+        }
+    }
+
+    func scrollViewDidChangeAdjustedContentInset(_ scrollView: UIScrollView) {
+        guard let wv = webView, scrollView === wv.scrollView else { return }
+        resetWebViewViewport()
+    }
+
     @objc private func onAppWillResignActive() {
         volumeInterceptor?.stop()
     }
@@ -193,9 +233,14 @@ final class FolioViewController: UIViewController, WKNavigationDelegate, WKUIDel
         wv.translatesAutoresizingMaskIntoConstraints = false
         wv.isOpaque = false
         wv.backgroundColor = .clear
+        wv.allowsLinkPreview = false
         wv.scrollView.backgroundColor = .clear
         wv.scrollView.contentInsetAdjustmentBehavior = .never
+        wv.scrollView.automaticallyAdjustsScrollIndicatorInsets = false
+        wv.scrollView.contentInset = .zero
+        wv.scrollView.scrollIndicatorInsets = .zero
         wv.scrollView.bounces = false
+        wv.scrollView.delegate = self
         wv.navigationDelegate = self
         wv.uiDelegate = self
         view.addSubview(wv)
@@ -626,8 +671,24 @@ final class FolioViewController: UIViewController, WKNavigationDelegate, WKUIDel
         case "setImmersive":
             let enabled = boolVal("enabled")
             isReadingImmersive = enabled
-            statusBarHidden = enabled
-            setNeedsStatusBarAppearanceUpdate()
+            // iPadOS 26 反复隐显顶部状态栏易触发 WKWebView 整页下移，iPad 端保持状态栏常驻并依靠阅读页顶部安全区避让
+            let shouldHideBar = enabled && (UIDevice.current.userInterfaceIdiom != .pad)
+            if statusBarHidden != shouldHideBar {
+                statusBarHidden = shouldHideBar
+                UIView.performWithoutAnimation {
+                    self.setNeedsStatusBarAppearanceUpdate()
+                    self.view.setNeedsLayout()
+                    self.view.layoutIfNeeded()
+                }
+            }
+            resetWebViewViewport()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) { [weak self] in
+                self?.resetWebViewViewport()
+                self?.evalJS("try{window.scrollTo(0,0);document.documentElement.scrollTop=0;document.body.scrollTop=0;}catch(e){}")
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.28) { [weak self] in
+                self?.resetWebViewViewport()
+            }
             updateVolumePagingState()
 
         case "setVolumePaging":
