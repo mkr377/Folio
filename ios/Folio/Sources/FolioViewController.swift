@@ -1,0 +1,719 @@
+import UIKit
+import WebKit
+import UniformTypeIdentifiers
+
+private final class WeakScriptMessageHandler: NSObject, WKScriptMessageHandler {
+    weak var delegate: WKScriptMessageHandler?
+    init(delegate: WKScriptMessageHandler) {
+        self.delegate = delegate
+    }
+    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        delegate?.userContentController(userContentController, didReceive: message)
+    }
+}
+
+final class FolioViewController: UIViewController, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler, UIDocumentPickerDelegate {
+    private var webView: WKWebView!
+    private let bgRunner = FolioBgWebRunner()
+
+    private var lightStatusBarIcons = false
+    private var statusBarHidden = false
+    private var pendingTargetBookId: String = ""
+    private var pageReady = false
+    private var pendingIncomingURLs: [URL] = []
+    private var toastLabel: UILabel?
+    private var toastHideWork: DispatchWorkItem?
+
+    override var preferredStatusBarStyle: UIStatusBarStyle {
+        lightStatusBarIcons ? .lightContent : .darkContent
+    }
+
+    override var prefersStatusBarHidden: Bool {
+        statusBarHidden
+    }
+
+    override var preferredStatusBarUpdateAnimation: UIStatusBarAnimation {
+        .fade
+    }
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        view.backgroundColor = UIColor(folioHex: "#F7F6F2")
+        setupWebView()
+        loadApp()
+    }
+
+    private func setupWebView() {
+        let cfg = WKWebViewConfiguration()
+        cfg.websiteDataStore = .default()
+        cfg.allowsInlineMediaPlayback = true
+        cfg.setURLSchemeHandler(FolioSchemeHandler(), forURLScheme: FolioConfig.appScheme)
+
+        let ucc = WKUserContentController()
+        let weakHandler = WeakScriptMessageHandler(delegate: self)
+        ucc.add(weakHandler, name: "folioBridge")
+
+        let bootstrapJS = buildBridgeBootstrapScript()
+        let userScript = WKUserScript(source: bootstrapJS, injectionTime: .atDocumentStart, forMainFrameOnly: true)
+        ucc.addUserScript(userScript)
+        cfg.userContentController = ucc
+
+        let wv = WKWebView(frame: .zero, configuration: cfg)
+        wv.translatesAutoresizingMaskIntoConstraints = false
+        wv.isOpaque = false
+        wv.backgroundColor = .clear
+        wv.scrollView.backgroundColor = .clear
+        wv.scrollView.contentInsetAdjustmentBehavior = .never
+        wv.scrollView.bounces = false
+        wv.navigationDelegate = self
+        wv.uiDelegate = self
+        view.addSubview(wv)
+
+        NSLayoutConstraint.activate([
+            wv.topAnchor.constraint(equalTo: view.topAnchor),
+            wv.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            wv.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            wv.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+        ])
+
+        self.webView = wv
+    }
+
+    private func buildBridgeBootstrapScript() -> String {
+        let storeMap = FolioStorage.shared.readAllStoreMap()
+        let storeJson: String
+        if let data = try? JSONSerialization.data(withJSONObject: storeMap, options: []),
+           let str = String(data: data, encoding: .utf8) {
+            storeJson = str
+        } else {
+            storeJson = "{}"
+        }
+        let booksJson = FolioStorage.shared.listLocalBooksJSON()
+
+        return """
+        (function(){
+          if (window.__folioIosBridgeReady) return;
+          window.__folioIosBridgeReady = true;
+          window.__folioPlatform = 'ios';
+          window.__folioIosStore = \(storeJson);
+          window.__folioIosBooks = \(booksJson);
+
+          function post(action, payload) {
+            try {
+              window.webkit.messageHandlers.folioBridge.postMessage(
+                Object.assign({ action: action }, payload || {})
+              );
+            } catch (e) {}
+          }
+
+          window.AndroidBridge = {
+            getStore: function(key) {
+              var k = String(key == null ? '' : key);
+              return Object.prototype.hasOwnProperty.call(window.__folioIosStore, k)
+                ? String(window.__folioIosStore[k])
+                : '';
+            },
+            setStore: function(key, val) {
+              var k = String(key == null ? '' : key);
+              var v = String(val == null ? '' : val);
+              window.__folioIosStore[k] = v;
+              post('setStore', { key: k, value: v });
+            },
+            listLocalBooks: function() {
+              try { return JSON.stringify(window.__folioIosBooks || []); } catch (e) { return '[]'; }
+            },
+            deleteBook: function(id) {
+              var sid = String(id == null ? '' : id);
+              window.__folioIosBooks = (window.__folioIosBooks || []).filter(function(b) { return b && b.id !== sid; });
+              post('deleteBook', { id: sid });
+              return true;
+            },
+            pickEpub: function() { post('pickEpub', {}); },
+            pickEpubForBook: function(targetBookId) {
+              post('pickEpubForBook', { targetBookId: String(targetBookId || '') });
+            },
+            setThemeColors: function(bgHex, navHex, lightIcons) {
+              post('setThemeColors', {
+                bgHex: String(bgHex || '#F7F6F2'),
+                navHex: String(navHex || '#F7F6F2'),
+                lightIcons: !!lightIcons
+              });
+            },
+            setImmersive: function(enabled) { post('setImmersive', { enabled: !!enabled }); },
+            setVolumePaging: function(enabled) { post('setVolumePaging', { enabled: !!enabled }); },
+            openExternalUrl: function(url) { post('openExternalUrl', { url: String(url || '') }); },
+            startBaiduOAuth: function(authUrl) { post('startBaiduOAuth', { authUrl: String(authUrl || '') }); },
+            shareText: function(text) { post('shareText', { text: String(text || '') }); },
+            showToast: function(msg) { post('showToast', { msg: String(msg || '') }); },
+            httpRequest: function(reqId, method, urlStr, headersJson, body) {
+              post('httpRequest', {
+                reqId: String(reqId || ''),
+                method: String(method || 'GET'),
+                url: String(urlStr || ''),
+                headersJson: String(headersJson || '{}'),
+                body: String(body || '')
+              });
+            },
+            downloadBook: function(reqId, urlStr, bookId, headersJson) {
+              post('downloadBook', {
+                reqId: String(reqId || ''),
+                url: String(urlStr || ''),
+                bookId: String(bookId || ''),
+                headersJson: String(headersJson || '{}')
+              });
+            },
+            openZlibWebLogin: function(domainInput) {
+              post('openZlibWebLogin', { domain: String(domainInput || '') });
+            },
+            probeZlibDomain: function(reqId, domainInput) {
+              post('probeZlibDomain', { reqId: String(reqId || ''), domain: String(domainInput || '') });
+            },
+            baiduUploadText: function(reqId, accessToken, remotePath, textContent) {
+              post('baiduUploadText', {
+                reqId: String(reqId || ''),
+                accessToken: String(accessToken || ''),
+                remotePath: String(remotePath || ''),
+                textContent: String(textContent || '')
+              });
+            },
+            baiduUploadBook: function(reqId, accessToken, bookId, remotePath) {
+              post('baiduUploadBook', {
+                reqId: String(reqId || ''),
+                accessToken: String(accessToken || ''),
+                bookId: String(bookId || ''),
+                remotePath: String(remotePath || '')
+              });
+            },
+            baiduDownloadBook: function(reqId, accessToken, remotePath, bookId) {
+              post('baiduDownloadBook', {
+                reqId: String(reqId || ''),
+                accessToken: String(accessToken || ''),
+                remotePath: String(remotePath || ''),
+                bookId: String(bookId || '')
+              });
+            },
+            openWebBookBrowser: function(url, targetBookId, title) {
+              post('openWebBookBrowser', {
+                url: String(url || ''),
+                targetBookId: String(targetBookId || ''),
+                title: String(title || '')
+              });
+            },
+            bgWebEval: function(reqId, url, jsScript, timeoutMs) {
+              post('bgWebEval', {
+                reqId: String(reqId || ''),
+                url: String(url || ''),
+                jsScript: String(jsScript || ''),
+                timeoutMs: Number(timeoutMs || 15000)
+              });
+            },
+            bgWebDownloadBook: function(reqId, pageUrl, dlUrl, bookId) {
+              post('bgWebDownloadBook', {
+                reqId: String(reqId || ''),
+                pageUrl: String(pageUrl || ''),
+                dlUrl: String(dlUrl || ''),
+                bookId: String(bookId || '')
+              });
+            }
+          };
+        })();
+        """
+    }
+
+    private func loadApp() {
+        if let url = URL(string: "\(FolioConfig.appOrigin)/app/index.html") {
+            webView.load(URLRequest(url: url))
+        }
+    }
+
+    // MARK: - JS Dispatch Helpers
+
+    private func evalJS(_ js: String) {
+        DispatchQueue.main.async {
+            self.webView?.evaluateJavaScript(js, completionHandler: nil)
+        }
+    }
+
+    private func syncLocalBooksCacheToJS(completion: (() -> Void)? = nil) {
+        let json = FolioStorage.shared.listLocalBooksJSON()
+        DispatchQueue.main.async {
+            self.webView?.evaluateJavaScript("window.__folioIosBooks = \(json);") { _, _ in
+                completion?()
+            }
+        }
+    }
+
+    private func notifyNativeCallback(reqId: String, status: Int, body: String, error: String) {
+        let js = "window.__folioNativeCallback && window.__folioNativeCallback("
+            + "\(FolioConfig.jsonQuote(reqId)), \(status), \(FolioConfig.jsonQuote(body)), \(FolioConfig.jsonQuote(error)));"
+        evalJS(js)
+    }
+
+    private func notifyDownloadProgress(bookId: String, percent: Int) {
+        let js = "window.__folioDownloadProgress && window.__folioDownloadProgress("
+            + "\(FolioConfig.jsonQuote(bookId)), \(percent));"
+        evalJS(js)
+    }
+
+    private func notifyBookImported(_ info: [String: Any]) {
+        syncLocalBooksCacheToJS { [weak self] in
+            guard let data = try? JSONSerialization.data(withJSONObject: info, options: []),
+                  let payload = String(data: data, encoding: .utf8) else { return }
+            self?.evalJS("window.__folioBookImported && window.__folioBookImported(\(payload));")
+        }
+    }
+
+    private func notifyImportError(_ msg: String) {
+        evalJS("window.__folioImportError && window.__folioImportError(\(FolioConfig.jsonQuote(msg)));")
+    }
+
+    private func notifyZlibCookieCaptured(host: String, uid: String, ukey: String, silent: Bool) {
+        let js = "window.__folioZlibCookieCaptured && window.__folioZlibCookieCaptured("
+            + "\(FolioConfig.jsonQuote(host)), \(FolioConfig.jsonQuote(uid)), \(FolioConfig.jsonQuote(ukey)), \(silent ? "true" : "false"));"
+        evalJS(js)
+    }
+
+    private func notifyZlibDomainChanged(_ host: String) {
+        guard !host.isEmpty, !FolioConfig.isZlibDeprecated(host) else { return }
+        evalJS("window.__folioZlibDomainChanged && window.__folioZlibDomainChanged(\(FolioConfig.jsonQuote(host)));")
+    }
+
+    private func notifyOAuthCallback(_ urlString: String) {
+        evalJS("window.__folioOAuthCallback && window.__folioOAuthCallback(\(FolioConfig.jsonQuote(urlString)));")
+    }
+
+    // MARK: - Lightweight Native Toast
+
+    func showToast(_ message: String) {
+        let text = message.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return }
+        DispatchQueue.main.async {
+            self.toastHideWork?.cancel()
+            let label: UILabel
+            if let existing = self.toastLabel {
+                label = existing
+            } else {
+                let l = UILabel()
+                l.translatesAutoresizingMaskIntoConstraints = false
+                l.backgroundColor = UIColor(white: 0.1, alpha: 0.86)
+                l.textColor = .white
+                l.font = .systemFont(ofSize: 13.5, weight: .medium)
+                l.textAlignment = .center
+                l.numberOfLines = 2
+                l.layer.cornerRadius = 18
+                l.clipsToBounds = true
+                l.isUserInteractionEnabled = false
+                self.view.addSubview(l)
+                NSLayoutConstraint.activate([
+                    l.centerXAnchor.constraint(equalTo: self.view.centerXAnchor),
+                    l.bottomAnchor.constraint(equalTo: self.view.safeAreaLayoutGuide.bottomAnchor, constant: -68),
+                    l.widthAnchor.constraint(lessThanOrEqualTo: self.view.widthAnchor, constant: -48),
+                    l.heightAnchor.constraint(greaterThanOrEqualToConstant: 36),
+                ])
+                self.toastLabel = l
+                label = l
+            }
+            label.text = "   \(text)   "
+            self.view.bringSubviewToFront(label)
+            UIView.animate(withDuration: 0.18) { label.alpha = 1.0 }
+
+            let work = DispatchWorkItem { [weak self] in
+                UIView.animate(withDuration: 0.25) { self?.toastLabel?.alpha = 0.0 }
+            }
+            self.toastHideWork = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2.2, execute: work)
+        }
+    }
+
+    // MARK: - Incoming URL & File Import (folio:// OAuth or Open-In EPUB/MOBI)
+
+    func handleIncomingURL(_ url: URL) {
+        if !pageReady {
+            pendingIncomingURLs.append(url)
+            return
+        }
+        if url.scheme?.lowercased() == "folio" {
+            notifyOAuthCallback(url.absoluteString)
+            return
+        }
+        if url.isFileURL {
+            importBookFile(from: url, targetBookId: "")
+        }
+    }
+
+    private func importBookFile(from url: URL, targetBookId: String) {
+        DispatchQueue.global(qos: .userInitiated).async {
+            let scoped = url.startAccessingSecurityScopedResource()
+            defer {
+                if scoped { url.stopAccessingSecurityScopedResource() }
+            }
+            let fileName = url.lastPathComponent.isEmpty ? "book.epub" : url.lastPathComponent
+            let cleanTarget = FolioStorage.safeId(targetBookId)
+            let id = cleanTarget.isEmpty ? "b_\(Int(Date().timeIntervalSince1970 * 1000))" : cleanTarget
+            let tmp = FolioStorage.shared.booksDir.appendingPathComponent("\(id)_\(UUID().uuidString.prefix(6)).part")
+            do {
+                try? FileManager.default.removeItem(at: tmp)
+                try FileManager.default.copyItem(at: url, to: tmp)
+                guard let detected = FolioStorage.detectBookExtension(at: tmp) else {
+                    try? FileManager.default.removeItem(at: tmp)
+                    self.notifyImportError("所选文件不是有效的 EPUB 或 MOBI 格式（当前支持 EPUB / MOBI）")
+                    return
+                }
+                let out = FolioStorage.shared.booksDir.appendingPathComponent(id + detected.ext)
+                FolioStorage.shared.deleteOtherVariants(id: id, keepExt: detected.ext)
+                try? FileManager.default.removeItem(at: out)
+                try FileManager.default.moveItem(at: tmp, to: out)
+                let info: [String: Any] = [
+                    "id": id,
+                    "targetBookId": cleanTarget,
+                    "fileName": fileName,
+                    "format": String(detected.ext.dropFirst()),
+                    "size": detected.size,
+                    "url": "\(FolioConfig.appOrigin)/books/\(id)\(detected.ext)",
+                ]
+                self.notifyBookImported(info)
+            } catch {
+                try? FileManager.default.removeItem(at: tmp)
+                self.notifyImportError("导入失败：\(error.localizedDescription)")
+            }
+        }
+    }
+
+    private func presentDocumentPicker(targetBookId: String) {
+        pendingTargetBookId = targetBookId
+        var types: [UTType] = [.epub, .data, .item]
+        if let mobiType = UTType(filenameExtension: "mobi") {
+            types.insert(mobiType, at: 1)
+        }
+        let picker = UIDocumentPickerViewController(forOpeningContentTypes: types, asCopy: true)
+        picker.delegate = self
+        picker.allowsMultipleSelection = false
+        present(picker, animated: true)
+    }
+
+    func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+        guard let url = urls.first else { return }
+        let target = pendingTargetBookId
+        pendingTargetBookId = ""
+        importBookFile(from: url, targetBookId: target)
+    }
+
+    func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
+        pendingTargetBookId = ""
+    }
+
+    // MARK: - Sync Existing WebKit Z-Library Cookies on Launch
+
+    private func syncZlibCookiesFromWebKit() {
+        let stored = FolioStorage.shared.readStoredZlibConfig()
+        guard stored.userId.isEmpty || stored.userKey.isEmpty else { return }
+        WKWebsiteDataStore.default().httpCookieStore.getAllCookies { [weak self] cookies in
+            guard let self = self else { return }
+            var uid = ""
+            var ukey = ""
+            var host = ""
+            for cand in FolioConfig.zlibPresetDomains {
+                var cUid = ""
+                var cUkey = ""
+                for ck in cookies {
+                    let dom = ck.domain.lowercased()
+                    let match = dom.hasPrefix(".") ? (cand == String(dom.dropFirst()) || cand.hasSuffix(dom)) : (cand == dom)
+                    if !match { continue }
+                    if ck.name == "remix_userid" { cUid = ck.value.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    if ck.name == "remix_userkey" { cUkey = ck.value.trimmingCharacters(in: .whitespacesAndNewlines) }
+                }
+                if !cUid.isEmpty && !cUkey.isEmpty && cUid.lowercased() != "null" {
+                    uid = cUid
+                    ukey = cUkey
+                    host = cand
+                    break
+                }
+            }
+            if !uid.isEmpty && !ukey.isEmpty {
+                self.notifyZlibCookieCaptured(host: host, uid: uid, ukey: ukey, silent: true)
+            }
+        }
+    }
+
+    // MARK: - WKNavigationDelegate & WKUIDelegate
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        pageReady = true
+        if !pendingIncomingURLs.isEmpty {
+            let queued = pendingIncomingURLs
+            pendingIncomingURLs.removeAll()
+            for u in queued { handleIncomingURL(u) }
+        }
+        syncZlibCookiesFromWebKit()
+    }
+
+    func webView(_ webView: WKWebView, runJavaScriptAlertPanelWithMessage message: String, initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping () -> Void) {
+        let ac = UIAlertController(title: nil, message: message, preferredStyle: .alert)
+        ac.addAction(UIAlertAction(title: "确定", style: .default) { _ in completionHandler() })
+        present(ac, animated: true)
+    }
+
+    func webView(_ webView: WKWebView, runJavaScriptConfirmPanelWithMessage message: String, initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping (Bool) -> Void) {
+        let ac = UIAlertController(title: nil, message: message, preferredStyle: .alert)
+        ac.addAction(UIAlertAction(title: "取消", style: .cancel) { _ in completionHandler(false) })
+        ac.addAction(UIAlertAction(title: "确定", style: .default) { _ in completionHandler(true) })
+        present(ac, animated: true)
+    }
+
+    // MARK: - WKScriptMessageHandler (AndroidBridge Implementation)
+
+    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        guard message.name == "folioBridge", let dict = message.body as? [String: Any],
+              let action = dict["action"] as? String else { return }
+
+        func str(_ k: String) -> String { (dict[k] as? String) ?? "" }
+        func boolVal(_ k: String) -> Bool { (dict[k] as? Bool) ?? ((dict[k] as? NSNumber)?.boolValue ?? false) }
+        func intVal(_ k: String, def: Int) -> Int { (dict[k] as? Int) ?? ((dict[k] as? NSNumber)?.intValue ?? def) }
+
+        switch action {
+        case "setStore":
+            FolioStorage.shared.writeStore(key: str("key"), value: str("value"))
+
+        case "deleteBook":
+            FolioStorage.shared.deleteBook(id: str("id"))
+            syncLocalBooksCacheToJS()
+
+        case "pickEpub":
+            presentDocumentPicker(targetBookId: "")
+
+        case "pickEpubForBook":
+            presentDocumentPicker(targetBookId: str("targetBookId"))
+
+        case "setThemeColors":
+            let bgHex = str("bgHex")
+            if let col = UIColor(folioHex: bgHex) {
+                view.backgroundColor = col
+            }
+            lightStatusBarIcons = boolVal("lightIcons")
+            setNeedsStatusBarAppearanceUpdate()
+
+        case "setImmersive":
+            statusBarHidden = boolVal("enabled")
+            setNeedsStatusBarAppearanceUpdate()
+
+        case "setVolumePaging":
+            break // iOS reserves hardware volume buttons for system volume
+
+        case "openExternalUrl":
+            if let u = URL(string: str("url")) {
+                UIApplication.shared.open(u)
+            }
+
+        case "shareText":
+            let text = str("text")
+            guard !text.isEmpty else { return }
+            let ac = UIActivityViewController(activityItems: [text], applicationActivities: nil)
+            if let pop = ac.popoverPresentationController {
+                pop.sourceView = view
+                pop.sourceRect = CGRect(x: view.bounds.midX, y: view.bounds.midY, width: 1, height: 1)
+                pop.permittedArrowDirections = []
+            }
+            present(ac, animated: true)
+
+        case "showToast":
+            showToast(str("msg"))
+
+        case "httpRequest":
+            let reqId = str("reqId")
+            FolioNetworkService.shared.httpRequest(
+                method: str("method"),
+                urlStr: str("url"),
+                headersJson: str("headersJson"),
+                body: str("body")
+            ) { [weak self] code, body, err in
+                self?.notifyNativeCallback(reqId: reqId, status: code, body: body, error: err)
+            }
+
+        case "downloadBook":
+            let reqId = str("reqId")
+            FolioNetworkService.shared.downloadBook(
+                urlStr: str("url"),
+                bookId: str("bookId"),
+                headersJson: str("headersJson"),
+                onProgress: { [weak self] bid, pct in
+                    self?.notifyDownloadProgress(bookId: bid, percent: pct)
+                }
+            ) { [weak self] code, body, err in
+                if code == 200 {
+                    self?.syncLocalBooksCacheToJS {
+                        self?.notifyNativeCallback(reqId: reqId, status: code, body: body, error: err)
+                    }
+                } else {
+                    self?.notifyNativeCallback(reqId: reqId, status: code, body: body, error: err)
+                }
+            }
+
+        case "probeZlibDomain":
+            let reqId = str("reqId")
+            let domain = str("domain")
+            DispatchQueue.global(qos: .userInitiated).async {
+                let res = FolioNetworkService.shared.probeZlibDomainSync(domain)
+                let ok = (res["ok"] as? Bool) == true
+                let data = (try? JSONSerialization.data(withJSONObject: res)) ?? Data()
+                let json = String(data: data, encoding: .utf8) ?? "{}"
+                let err = ok ? "" : ((res["error"] as? String) ?? "域名不可用")
+                self.notifyNativeCallback(reqId: reqId, status: ok ? 200 : 502, body: json, error: err)
+            }
+
+        case "openZlibWebLogin":
+            let modal = ZlibWebLoginViewController(
+                initialDomain: str("domain"),
+                onCookieCaptured: { [weak self] host, uid, ukey, silent in
+                    self?.notifyZlibCookieCaptured(host: host, uid: uid, ukey: ukey, silent: silent)
+                },
+                onDomainChanged: { [weak self] host in
+                    self?.notifyZlibDomainChanged(host)
+                }
+            )
+            present(modal, animated: true)
+
+        case "openWebBookBrowser":
+            let url = str("url")
+            guard url.hasPrefix("http://") || url.hasPrefix("https://") else { return }
+            let modal = WebBookBrowserViewController(
+                url: url,
+                targetBookId: str("targetBookId"),
+                title: str("title"),
+                onBookImported: { [weak self] info in
+                    self?.notifyBookImported(info)
+                },
+                onCookieCaptured: { [weak self] host, uid, ukey, silent in
+                    self?.notifyZlibCookieCaptured(host: host, uid: uid, ukey: ukey, silent: silent)
+                },
+                onDomainChanged: { [weak self] host in
+                    self?.notifyZlibDomainChanged(host)
+                },
+                onToast: { [weak self] msg in
+                    self?.showToast(msg)
+                }
+            )
+            present(modal, animated: true)
+
+        case "startBaiduOAuth":
+            let authUrl = str("authUrl")
+            guard authUrl.hasPrefix("http://") || authUrl.hasPrefix("https://") else { return }
+            let modal = BaiduOAuthViewController(authURL: authUrl) { [weak self] cbUrl in
+                self?.notifyOAuthCallback(cbUrl)
+            }
+            present(modal, animated: true)
+
+        case "baiduUploadText":
+            let reqId = str("reqId")
+            let token = str("accessToken")
+            let remotePath = str("remotePath")
+            let content = str("textContent")
+            DispatchQueue.global(qos: .userInitiated).async {
+                do {
+                    let res = try FolioNetworkService.shared.baiduUploadSync(
+                        accessToken: token,
+                        remotePath: remotePath,
+                        fileURL: nil,
+                        memData: Data(content.utf8)
+                    )
+                    let data = try JSONSerialization.data(withJSONObject: res)
+                    let json = String(data: data, encoding: .utf8) ?? "{}"
+                    self.notifyNativeCallback(reqId: reqId, status: 200, body: json, error: "")
+                } catch {
+                    self.notifyNativeCallback(reqId: reqId, status: 500, body: "", error: error.localizedDescription)
+                }
+            }
+
+        case "baiduUploadBook":
+            let reqId = str("reqId")
+            let token = str("accessToken")
+            let bookId = str("bookId")
+            let remotePath = str("remotePath")
+            DispatchQueue.global(qos: .userInitiated).async {
+                guard let fileURL = FolioStorage.shared.findLocalBookFile(id: bookId) else {
+                    self.notifyNativeCallback(reqId: reqId, status: 404, body: "", error: "本地未找到电子书文件")
+                    return
+                }
+                let targetPath = remotePath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    ? "/apps/Folio/books/\(fileURL.lastPathComponent)"
+                    : remotePath
+                do {
+                    var res = try FolioNetworkService.shared.baiduUploadSync(
+                        accessToken: token,
+                        remotePath: targetPath,
+                        fileURL: fileURL,
+                        memData: nil
+                    )
+                    res["fileName"] = fileURL.lastPathComponent
+                    res["format"] = fileURL.lastPathComponent.hasSuffix(".mobi") ? "mobi" : "epub"
+                    let data = try JSONSerialization.data(withJSONObject: res)
+                    let json = String(data: data, encoding: .utf8) ?? "{}"
+                    self.notifyNativeCallback(reqId: reqId, status: 200, body: json, error: "")
+                } catch {
+                    self.notifyNativeCallback(reqId: reqId, status: 500, body: "", error: error.localizedDescription)
+                }
+            }
+
+        case "baiduDownloadBook":
+            let reqId = str("reqId")
+            FolioNetworkService.shared.baiduDownloadBook(
+                accessToken: str("accessToken"),
+                remotePath: str("remotePath"),
+                bookId: str("bookId"),
+                onProgress: { [weak self] bid, pct in
+                    self?.notifyDownloadProgress(bookId: bid, percent: pct)
+                }
+            ) { [weak self] code, body, err in
+                if code == 200 {
+                    self?.syncLocalBooksCacheToJS {
+                        self?.notifyNativeCallback(reqId: reqId, status: code, body: body, error: err)
+                    }
+                } else {
+                    self?.notifyNativeCallback(reqId: reqId, status: code, body: body, error: err)
+                }
+            }
+
+        case "bgWebEval":
+            let reqId = str("reqId")
+            let url = str("url")
+            let js = str("jsScript")
+            let timeoutMs = intVal("timeoutMs", def: 15000)
+            guard url.hasPrefix("http://") || url.hasPrefix("https://") else {
+                notifyNativeCallback(reqId: reqId, status: 400, body: "", error: "无效 URL")
+                return
+            }
+            bgRunner.runEval(in: view, url: url, jsScript: js, timeoutMs: timeoutMs) { [weak self] code, body, err in
+                self?.notifyNativeCallback(reqId: reqId, status: code, body: body, error: err)
+            }
+
+        case "bgWebDownloadBook":
+            let reqId = str("reqId")
+            let pageUrl = str("pageUrl")
+            let dlUrl = str("dlUrl")
+            let bookId = str("bookId")
+            guard dlUrl.hasPrefix("http://") || dlUrl.hasPrefix("https://") else {
+                notifyNativeCallback(reqId: reqId, status: 400, body: "", error: "无效下载 URL")
+                return
+            }
+            bgRunner.runDownloadBook(
+                in: view,
+                pageUrl: pageUrl,
+                dlUrl: dlUrl,
+                bookId: bookId,
+                onProgress: { [weak self] bid, pct in
+                    self?.notifyDownloadProgress(bookId: bid, percent: pct)
+                }
+            ) { [weak self] code, body, err in
+                if code == 200 {
+                    self?.syncLocalBooksCacheToJS {
+                        self?.notifyNativeCallback(reqId: reqId, status: code, body: body, error: err)
+                    }
+                } else {
+                    self?.notifyNativeCallback(reqId: reqId, status: code, body: body, error: err)
+                }
+            }
+
+        default:
+            break
+        }
+    }
+}

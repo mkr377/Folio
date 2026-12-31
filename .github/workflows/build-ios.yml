@@ -1,0 +1,93 @@
+name: Build iOS IPA
+
+on:
+  push:
+    branches: [ main ]
+    paths:
+      - 'ios/**'
+      - 'assets/web/**'
+      - '.github/workflows/build-ios.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-ios:
+    runs-on: macos-15
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify required web assets and icon
+        run: |
+          test -f assets/web/index.html
+          test -f assets/web/js/app.js
+          test -f assets/web/js/mobi.js
+          test -f ios/Folio/Resources/Assets.xcassets/AppIcon.appiconset/AppIcon-1024.png
+
+      - name: Install XcodeGen
+        run: |
+          brew install xcodegen
+          xcodegen --version
+          xcodebuild -version
+
+      - name: Generate Xcode project
+        run: xcodegen generate --spec ios/project.yml
+
+      - name: Build unsigned Release app (iphoneos arm64)
+        run: |
+          set -o pipefail
+          xcodebuild \
+            -project ios/Folio.xcodeproj \
+            -scheme Folio \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build/ios \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            AD_HOC_CODE_SIGNING_ALLOWED=YES \
+            build
+
+      - name: Verify bundled web assets inside Folio.app
+        run: |
+          APP_PATH="build/ios/Build/Products/Release-iphoneos/Folio.app"
+          test -d "$APP_PATH"
+          echo "=== Folio.app contents ==="
+          ls -la "$APP_PATH"
+          test -f "$APP_PATH/web/index.html"
+          test -f "$APP_PATH/web/js/app.js"
+          test -f "$APP_PATH/web/js/mobi.js"
+
+      - name: Package unsigned IPA
+        run: |
+          mkdir -p build/ipa/Payload dist
+          cp -R build/ios/Build/Products/Release-iphoneos/Folio.app build/ipa/Payload/Folio.app
+          (cd build/ipa && zip -qr "../../dist/Folio-1.0.0-unsigned.ipa" Payload)
+          ls -lh dist/Folio-1.0.0-unsigned.ipa
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Folio-iOS-unsigned-ipa
+          path: dist/Folio-1.0.0-unsigned.ipa
+          if-no-files-found: error
+
+      - name: Publish latest unsigned IPA release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="ios-latest"
+          NOTES="Folio iOS 1.0.0 未签名安装包（Commit: ${{ github.sha }}）。可使用 TrollStore（巨魔）免签永久安装，或通过 AltStore / SideStore / Sideloadly / 爱思助手 自签安装到 iPhone。"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/Folio-1.0.0-unsigned.ipa --clobber
+            gh release edit "$TAG" --notes "$NOTES"
+          else
+            gh release create "$TAG" dist/Folio-1.0.0-unsigned.ipa \
+              --title "Folio iOS Latest (Unsigned IPA)" \
+              --notes "$NOTES"
+          fi
