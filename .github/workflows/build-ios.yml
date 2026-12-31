@@ -30,7 +30,9 @@ jobs:
 
       - name: Install XcodeGen
         run: |
-          brew install xcodegen
+          curl -fsSL https://github.com/yonaskolb/XcodeGen/releases/download/2.49.1/xcodegen.zip -o /tmp/xcodegen.zip
+          unzip -q /tmp/xcodegen.zip -d /tmp/xcodegen_pkg
+          cd /tmp/xcodegen_pkg/xcodegen && ./install.sh
           xcodegen --version
           xcodebuild -version
 

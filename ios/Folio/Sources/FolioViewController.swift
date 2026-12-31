@@ -718,21 +718,16 @@ final class FolioViewController: UIViewController, WKNavigationDelegate, WKUIDel
             }
             if statusBarHidden != enabled {
                 if enabled {
-                    // 进入阅读隐藏状态栏前锁定顶部安全区，避免 WKWebView 感知 24->0 跳变
+                    // 仅在 FolioWebView 侧取 max(base.top, stableTopInset)，绝不叠加 additionalSafeAreaInsets（避免 iPhone 灵动岛 59pt 翻倍成 118pt）
                     webView?.lockTopSafeArea = true
                     statusBarHidden = true
-                    if lockedTop > 0 {
-                        additionalSafeAreaInsets = UIEdgeInsets(top: lockedTop, left: 0, bottom: 0, right: 0)
-                    }
                     UIView.performWithoutAnimation {
                         self.setNeedsStatusBarAppearanceUpdate()
                         self.view.setNeedsLayout()
                         self.view.layoutIfNeeded()
                     }
                 } else {
-                    // 退出阅读恢复状态栏时同步撤销额外安全区，保持 WKWebView 顶部安全区恒定不变
                     statusBarHidden = false
-                    additionalSafeAreaInsets = .zero
                     UIView.performWithoutAnimation {
                         self.setNeedsStatusBarAppearanceUpdate()
                         self.view.setNeedsLayout()
