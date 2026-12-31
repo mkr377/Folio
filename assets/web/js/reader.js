@@ -359,14 +359,40 @@
     }
   }
 
+  function setShelfShellVisible(visible) {
+    const shell = $("app-shell");
+    if (shell) shell.style.visibility = visible ? "" : "hidden";
+  }
+
   async function openBook(bookMeta, opts) {
+    const overlay = $("reader-overlay");
+    const article = $("reader-article");
     try {
-      let epub;
-      if (bookMeta && bookMeta.url) {
-        epub = await window.FolioEpub.openEpubFromUrl(bookMeta.url);
-      } else {
+      if (!bookMeta || !bookMeta.url) {
         throw new Error("未找到书籍文件地址");
       }
+      // 点书瞬间立刻用不透明阅读底板遮盖书架，杜绝解析期间卡在首页及半透明重影残留
+      const s = getSettings();
+      const bar = THEME_SYS_BAR[s.theme] || THEME_SYS_BAR.paper;
+      resetDragStyles();
+      overlay.setAttribute("data-theme", s.theme);
+      overlay.style.transition = "none";
+      overlay.style.opacity = "1";
+      overlay.classList.remove("hidden", "closing-up");
+      setShelfShellVisible(false);
+      $("rd-book-title").textContent = bookMeta.title || "";
+      $("rd-mini-top").textContent = bookMeta.title || "";
+      $("rd-page-info").textContent = "打开中…";
+      article.style.transition = "none";
+      article.style.opacity = "0";
+      article.innerHTML = "";
+      toggleControls(false);
+      toggleSheet(false);
+      toggleDrawer(false);
+      setThemeColors(bar.bg, bar.nav, bar.lightIcons);
+      setImmersive(true);
+
+      const epub = await window.FolioEpub.openEpubFromUrl(bookMeta.url);
       if (state.epub && state.epub.dispose) state.epub.dispose();
       state.epub = epub;
       state.bookMeta = bookMeta;
@@ -375,19 +401,7 @@
       state.sheetOpen = false;
       state.drawerOpen = false;
       state.sessionStart = Date.now();
-      resetDragStyles();
-
-      const overlay = $("reader-overlay");
-      const article = $("reader-article");
       $("rd-book-title").textContent = bookMeta.title || epub.title;
-      // 先在隐藏状态下预渲染好目标章节，避免打开新书闪白/闪旧内容
-      overlay.style.opacity = "0";
-      overlay.classList.remove("hidden", "closing-up");
-      article.innerHTML = "";
-      setImmersive(true);
-      toggleControls(false);
-      toggleSheet(false);
-      toggleDrawer(false);
 
       const saved = getAllProgress()[bookMeta.id] || { chapterIndex: 0, pctInChapter: 0 };
       const hasCustomChapter = opts && typeof opts.chapterIndex === "number" && opts.chapterIndex >= 0;
@@ -395,11 +409,15 @@
       const targetPct = hasCustomChapter ? 0 : (saved.pctInChapter || 0);
       await renderChapter(targetChapter, targetPct);
       requestAnimationFrame(() => {
-        overlay.style.transition = "opacity 0.18s ease";
-        overlay.style.opacity = "1";
+        article.style.transition = "opacity 0.1s ease";
+        article.style.opacity = "1";
       });
     } catch (e) {
-      $("reader-overlay").classList.add("hidden");
+      setShelfShellVisible(true);
+      overlay.classList.add("hidden");
+      article.style.opacity = "1";
+      setImmersive(false);
+      setThemeColors("#F7F6F2", "#FFFFFF", true);
       if (
         bookMeta &&
         bookMeta.cloudPath &&
@@ -428,9 +446,13 @@
       state.open = false;
       const overlay = $("reader-overlay");
       const article = $("reader-article");
+      setShelfShellVisible(true);
       overlay.classList.add("hidden");
       overlay.classList.remove("closing-up");
-      if (article) article.innerHTML = "";
+      if (article) {
+        article.innerHTML = "";
+        article.style.opacity = "1";
+      }
       resetDragStyles();
       $("selection-popover").classList.add("hidden");
       setImmersive(false);
@@ -451,6 +473,7 @@
     if (withSwipeUp) {
       if (state.closing) return;
       state.closing = true;
+      setShelfShellVisible(true);
       const overlay = $("reader-overlay");
       overlay.style.transition = "transform 0.22s cubic-bezier(0.22, 0.61, 0.36, 1)";
       overlay.style.transform = "translateY(-100%)";
@@ -860,7 +883,8 @@
           wrap.style.transform = `translateY(${pullPx}px)`;
           updatePullBookmarkUI(pullPx);
         } else {
-          // 上滑：整页跟手往上移（无 alpha 变化）
+          // 上滑：整页跟手往上移（无 alpha 变化），同时恢复底层书架可见
+          setShelfShellVisible(true);
           vp.classList.remove("pulling-gray");
           const overlay = $("reader-overlay");
           overlay.style.transition = "none";
@@ -903,6 +927,9 @@
         } else {
           overlay.style.transition = "transform 0.24s cubic-bezier(0.22, 1, 0.36, 1)";
           overlay.style.transform = "translateY(0)";
+          setTimeout(() => {
+            if (state.open && !state.closing) setShelfShellVisible(false);
+          }, 250);
         }
         state.dragAxis = null;
         state.dragY = 0;
