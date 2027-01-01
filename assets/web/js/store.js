@@ -77,6 +77,12 @@
     }
   }
 
+  function setWebInputFocused(focused) {
+    if (bridge && bridge.setWebInputFocused) {
+      bridge.setWebInputFocused(!!focused);
+    }
+  }
+
   function setVolumePaging(enabled) {
     if (bridge && bridge.setVolumePaging) {
       bridge.setVolumePaging(!!enabled);
@@ -256,6 +262,7 @@
     openWebBookBrowser,
     setThemeColors,
     setImmersive,
+    setWebInputFocused,
     setVolumePaging,
     openExternalUrl,
     shareText,

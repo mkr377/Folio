@@ -1,6 +1,6 @@
 /* 微信读书级精排阅读器核心（分页/滚动、主题排版、划线写想法、书签、目录、全文搜索） */
 (function () {
-  const { getItem, setItem, toast, setThemeColors, setImmersive, escapeHtml } = window.FolioStore;
+  const { getItem, setItem, toast, setThemeColors, setImmersive, setWebInputFocused, escapeHtml } = window.FolioStore;
 
   const THEME_SYS_BAR = {
     light: { bg: "#fcfcfc", nav: "#fcfcfc", lightIcons: true },
@@ -26,7 +26,123 @@
     touchStartY: 0,
     dragAxis: null,
     dragY: 0,
+    sliderDragging: false,
+    brightnessDragging: false,
+    renderSeq: 0,
+    openSeq: 0,
   };
+
+  function syncRangeTrack(el, val) {
+    if (!el) return;
+    const min = parseFloat(el.min || "0");
+    const max = parseFloat(el.max || "100");
+    const num = typeof val === "number" ? val : parseFloat(el.value || "0");
+    const pct = max > min ? Math.max(0, Math.min(100, ((num - min) / (max - min)) * 100)) : 0;
+    el.style.setProperty("--slider-pct", pct.toFixed(2) + "%");
+  }
+
+  function bindTouchSlider(el, handlers) {
+    if (!el) return;
+    let activeTouchId = null;
+    let lastTouchEndAt = 0;
+
+    function computeValueFromClientX(clientX) {
+      const rect = el.getBoundingClientRect();
+      const thumbR = 10;
+      const trackLeft = rect.left + thumbR;
+      const trackWidth = Math.max(1, rect.width - thumbR * 2);
+      const ratio = Math.max(0, Math.min(1, (clientX - trackLeft) / trackWidth));
+      const min = parseFloat(el.min || "0");
+      const max = parseFloat(el.max || "100");
+      const step = parseFloat(el.step || "1");
+      let val = min + ratio * (max - min);
+      if (step > 0) {
+        val = Math.round((val - min) / step) * step + min;
+      }
+      val = Math.max(min, Math.min(max, val));
+      const decimals = step < 1 ? Math.min(4, (String(step).split(".")[1] || "").length) : 0;
+      return Number(val.toFixed(decimals));
+    }
+
+    function applyValue(val, isStart) {
+      el.value = String(val);
+      syncRangeTrack(el, val);
+      if (isStart && handlers.onStart) handlers.onStart(val);
+      if (handlers.onMove) handlers.onMove(val);
+    }
+
+    function findTouch(touchList) {
+      if (activeTouchId == null) return touchList[0] || null;
+      for (let i = 0; i < touchList.length; i++) {
+        if (touchList[i].identifier === activeTouchId) return touchList[i];
+      }
+      return null;
+    }
+
+    el.addEventListener("touchstart", (e) => {
+      if (!e.changedTouches || !e.changedTouches.length) return;
+      if (e.cancelable) e.preventDefault();
+      e.stopPropagation();
+      const t = e.changedTouches[0];
+      activeTouchId = t.identifier;
+      el.classList.add("dragging");
+      applyValue(computeValueFromClientX(t.clientX), true);
+    }, { passive: false });
+
+    el.addEventListener("touchmove", (e) => {
+      const t = findTouch(e.touches);
+      if (!t) return;
+      if (e.cancelable) e.preventDefault();
+      e.stopPropagation();
+      applyValue(computeValueFromClientX(t.clientX), false);
+    }, { passive: false });
+
+    function finishTouch(e) {
+      if (activeTouchId == null) return;
+      const t = findTouch(e.changedTouches);
+      if (!t) return;
+      if (e.cancelable) e.preventDefault();
+      e.stopPropagation();
+      const val = computeValueFromClientX(t.clientX);
+      activeTouchId = null;
+      lastTouchEndAt = Date.now();
+      el.classList.remove("dragging");
+      el.value = String(val);
+      syncRangeTrack(el, val);
+      if (handlers.onCommit) handlers.onCommit(val);
+    }
+
+    el.addEventListener("touchend", finishTouch, { passive: false });
+    el.addEventListener("touchcancel", finishTouch, { passive: false });
+
+    // 桌面端鼠标/键盘兼容（触摸结束 400ms 内忽略浏览器合成事件，防止重复提交）
+    el.addEventListener("input", () => {
+      if (activeTouchId != null || Date.now() - lastTouchEndAt < 400) return;
+      const val = parseFloat(el.value);
+      syncRangeTrack(el, val);
+      if (!el.classList.contains("dragging")) {
+        el.classList.add("dragging");
+        if (handlers.onStart) handlers.onStart(val);
+      }
+      if (handlers.onMove) handlers.onMove(val);
+    });
+
+    el.addEventListener("change", () => {
+      if (activeTouchId != null || Date.now() - lastTouchEndAt < 400) return;
+      const val = parseFloat(el.value);
+      el.classList.remove("dragging");
+      syncRangeTrack(el, val);
+      if (handlers.onCommit) handlers.onCommit(val);
+    });
+
+    window.addEventListener("mouseup", () => {
+      if (activeTouchId != null || !el.classList.contains("dragging")) return;
+      const val = parseFloat(el.value);
+      el.classList.remove("dragging");
+      syncRangeTrack(el, val);
+      if (handlers.onCommit) handlers.onCommit(val);
+    });
+  }
 
   const $ = (id) => document.getElementById(id);
 
@@ -60,7 +176,7 @@
     setItem("bookmarks", list);
   }
 
-  function applySettingsToDom() {
+  function applySettingsToDom(skipLayout) {
     const s = getSettings();
     const overlay = $("reader-overlay");
     const article = $("reader-article");
@@ -85,11 +201,15 @@
       article.style.transform = "none";
     } else {
       viewport.classList.remove("scroll-mode");
-      layoutPaged();
+      if (!skipLayout) layoutPaged();
     }
 
     $("rd-font-val").textContent = String(s.fontSize);
-    $("rd-brightness").value = String(s.brightness || 100);
+    if (!state.brightnessDragging) {
+      const bVal = s.brightness || 100;
+      $("rd-brightness").value = String(bVal);
+      syncRangeTrack($("rd-brightness"), bVal);
+    }
     document.querySelectorAll("#rd-theme-dots button").forEach((b) => b.classList.toggle("active", b.dataset.theme === s.theme));
     document.querySelectorAll("#rd-font-family button").forEach((b) => b.classList.toggle("active", b.dataset.ff === s.fontFamily));
     document.querySelectorAll("#rd-line-height button").forEach((b) => b.classList.toggle("active", parseFloat(b.dataset.lh) === parseFloat(s.lineHeight)));
@@ -216,8 +336,11 @@
       $("rd-page-info").textContent = `${state.pageIndex + 1} / ${state.totalPages}`;
     }
     const overall = Math.min(100, Math.round(((state.chapterIndex + pctInCh) / totalCh) * 100));
-    $("rd-progress-pct").textContent = overall + "%";
-    $("rd-slider").value = String(overall);
+    if (!state.sliderDragging) {
+      $("rd-progress-pct").textContent = overall + "%";
+      $("rd-slider").value = String(overall);
+      syncRangeTrack($("rd-slider"), overall);
+    }
     const chLabel = getChapterTitle(state.chapterIndex);
     $("rd-mini-top").textContent = chLabel;
     updateBookmarkIcon();
@@ -322,12 +445,101 @@
     });
   }
 
-  async function renderChapter(idx, targetPct, slideDir) {
+  function refreshCurrentChapterHighlights() {
+    const article = $("reader-article");
+    if (!article) return;
+    const marks = article.querySelectorAll("mark.folio-hl");
+    marks.forEach((mark) => {
+      const parent = mark.parentNode;
+      if (!parent) return;
+      while (mark.firstChild) parent.insertBefore(mark.firstChild, mark);
+      parent.removeChild(mark);
+    });
+    article.normalize();
+    applyHighlightsToArticle();
+  }
+
+  function findHighlightMarkElement(highlightId, highlightText) {
+    const article = $("reader-article");
+    if (!article) return null;
+    if (highlightId) {
+      const marks = article.querySelectorAll("mark.folio-hl");
+      for (let i = 0; i < marks.length; i++) {
+        if (marks[i].dataset.hid === highlightId) return marks[i];
+      }
+    }
+    if (highlightText) {
+      const needle = highlightText.trim().slice(0, 24);
+      if (needle) {
+        const marks = article.querySelectorAll("mark.folio-hl");
+        for (let i = 0; i < marks.length; i++) {
+          if ((marks[i].textContent || "").includes(needle)) return marks[i];
+        }
+      }
+    }
+    return null;
+  }
+
+  function focusHighlightInCurrentChapter(highlightId, highlightText) {
+    const mark = findHighlightMarkElement(highlightId, highlightText);
+    if (!mark) return false;
+    const s = getSettings();
+    const vp = $("reader-viewport");
+    const article = $("reader-article");
+    if (s.pageMode === "scroll") {
+      const vpRect = vp.getBoundingClientRect();
+      const markRect = mark.getBoundingClientRect();
+      const targetTop = Math.max(0, vp.scrollTop + markRect.top - vpRect.top - vp.clientHeight * 0.28);
+      vp.scrollTop = targetTop;
+      updateFooterStats();
+    } else {
+      const pageStep = parseFloat(vp.dataset.pageStep || "0");
+      if (pageStep > 0) {
+        const articleRect = article.getBoundingClientRect();
+        const markRect = mark.getBoundingClientRect();
+        const offsetX = markRect.left - articleRect.left;
+        const targetPage = Math.max(0, Math.min(state.totalPages - 1, Math.floor((offsetX + 4) / pageStep)));
+        state.pageIndex = targetPage;
+        setArticleTransform(state.pageIndex * pageStep, false);
+        updateFooterStats();
+      }
+    }
+    const hid = mark.dataset.hid;
+    const group = hid
+      ? Array.from(article.querySelectorAll("mark.folio-hl")).filter((m) => m.dataset.hid === hid)
+      : [mark];
+    group.forEach((m) => {
+      m.classList.remove("hl-flash");
+      void m.offsetWidth;
+      m.classList.add("hl-flash");
+      setTimeout(() => m.classList.remove("hl-flash"), 1350);
+    });
+    return true;
+  }
+
+  async function jumpToHighlight(item) {
+    if (!item || !state.epub) return;
+    toggleDrawer(false);
+    toggleControls(false);
+    const targetCh = typeof item.chapterIndex === "number" ? item.chapterIndex : 0;
+    if (targetCh === state.chapterIndex) {
+      if (!focusHighlightInCurrentChapter(item.id, item.text)) {
+        refreshCurrentChapterHighlights();
+        focusHighlightInCurrentChapter(item.id, item.text);
+      }
+      return;
+    }
+    await renderChapter(targetCh, 0, 0, { highlightId: item.id, highlightText: item.text || "" });
+  }
+
+  async function renderChapter(idx, targetPct, slideDir, opts) {
     if (!state.epub) return;
+    const seq = ++state.renderSeq;
     const maxIdx = state.epub.spine.length - 1;
     idx = Math.max(0, Math.min(maxIdx, idx));
     state.chapterIndex = idx;
     const html = await state.epub.loadChapterHtml(idx);
+    if (seq !== state.renderSeq || !state.epub) return;
     const article = $("reader-article");
     article.style.transition = "none";
     article.style.transform = "translateX(0px)";
@@ -336,12 +548,21 @@
     $("reader-viewport").scrollTop = 0;
 
     const s = getSettings();
+    const hlId = opts && opts.highlightId ? opts.highlightId : "";
+    const hlText = opts && opts.highlightText ? opts.highlightText : "";
     if (s.pageMode === "scroll") {
-      applySettingsToDom();
-      if (targetPct && targetPct > 0) {
+      applySettingsToDom(true);
+      if (hlId || hlText) {
         requestAnimationFrame(() => {
+          if (seq !== state.renderSeq) return;
+          if (!focusHighlightInCurrentChapter(hlId, hlText)) updateFooterStats();
+        });
+      } else if (targetPct === "last" || (typeof targetPct === "number" && targetPct > 0)) {
+        requestAnimationFrame(() => {
+          if (seq !== state.renderSeq) return;
           const vp = $("reader-viewport");
-          vp.scrollTop = targetPct * Math.max(0, vp.scrollHeight - vp.clientHeight);
+          const ratio = targetPct === "last" ? 1 : Math.min(1, targetPct);
+          vp.scrollTop = ratio * Math.max(0, vp.scrollHeight - vp.clientHeight);
           updateFooterStats();
         });
       } else {
@@ -349,11 +570,23 @@
       }
     } else {
       state.pageIndex = targetPct === "last" ? 9999 : 0;
-      applySettingsToDom();
-      if (typeof targetPct === "number" && targetPct > 0) {
-        state.pageIndex = Math.min(state.totalPages - 1, Math.floor(targetPct * state.totalPages));
-        layoutPaged(false, slideDir || 0);
-      } else if (slideDir) {
+      applySettingsToDom(true);
+      layoutPaged(false, 0);
+      if (hlId || hlText) {
+        focusHighlightInCurrentChapter(hlId, hlText);
+      } else if (typeof targetPct === "number" && targetPct > 0) {
+        const nextPage = Math.min(
+          state.totalPages - 1,
+          Math.round(Math.min(1, targetPct) * Math.max(0, state.totalPages - 1))
+        );
+        if (nextPage !== state.pageIndex) {
+          state.pageIndex = nextPage;
+          const pageStep = parseFloat($("reader-viewport").dataset.pageStep || "0");
+          setArticleTransform(state.pageIndex * pageStep, false);
+          updateFooterStats();
+        }
+      }
+      if (slideDir) {
         playWrapSlideIn(slideDir);
       }
     }
@@ -367,6 +600,7 @@
   async function openBook(bookMeta, opts) {
     const overlay = $("reader-overlay");
     const article = $("reader-article");
+    const openSeq = ++state.openSeq;
     try {
       if (!bookMeta || !bookMeta.url) {
         throw new Error("未找到书籍文件地址");
@@ -375,10 +609,14 @@
       const s = getSettings();
       const bar = THEME_SYS_BAR[s.theme] || THEME_SYS_BAR.paper;
       resetDragStyles();
+      resetSliderDragState();
       overlay.setAttribute("data-theme", s.theme);
       overlay.style.transition = "none";
       overlay.style.opacity = "1";
       overlay.classList.remove("hidden", "closing-up");
+      if (opts && opts.closeModalAfterCover && window.FolioApp && window.FolioApp.closeModal) {
+        window.FolioApp.closeModal();
+      }
       setShelfShellVisible(false);
       $("rd-book-title").textContent = bookMeta.title || "";
       $("rd-mini-top").textContent = bookMeta.title || "";
@@ -392,7 +630,15 @@
       setThemeColors(bar.bg, bar.nav, bar.lightIcons);
       setImmersive(true);
 
+      // 先让浏览器把阅读底板完整绘制一帧，避免同步解压 EPUB 造成点击冻结感
+      await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      if (openSeq !== state.openSeq) return;
+
       const epub = await window.FolioEpub.openEpubFromUrl(bookMeta.url);
+      if (openSeq !== state.openSeq) {
+        if (epub && epub.dispose) epub.dispose();
+        return;
+      }
       if (state.epub && state.epub.dispose) state.epub.dispose();
       state.epub = epub;
       state.bookMeta = bookMeta;
@@ -407,7 +653,11 @@
       const hasCustomChapter = opts && typeof opts.chapterIndex === "number" && opts.chapterIndex >= 0;
       const targetChapter = hasCustomChapter ? opts.chapterIndex : (saved.chapterIndex || 0);
       const targetPct = hasCustomChapter ? 0 : (saved.pctInChapter || 0);
-      await renderChapter(targetChapter, targetPct);
+      const renderOpts = opts && (opts.highlightId || opts.highlightText)
+        ? { highlightId: opts.highlightId || "", highlightText: opts.highlightText || "" }
+        : null;
+      await renderChapter(targetChapter, targetPct, 0, renderOpts);
+      if (openSeq !== state.openSeq) return;
       requestAnimationFrame(() => {
         article.style.transition = "opacity 0.1s ease";
         article.style.opacity = "1";
@@ -454,6 +704,7 @@
         article.style.opacity = "1";
       }
       resetDragStyles();
+      resetSliderDragState();
       $("selection-popover").classList.add("hidden");
       setImmersive(false);
       setThemeColors("#F7F6F2", "#FFFFFF", true);
@@ -516,14 +767,27 @@
     }
   }
 
+  function resetSliderDragState() {
+    state.sliderDragging = false;
+    state.brightnessDragging = false;
+    const s1 = $("rd-slider");
+    const s2 = $("rd-brightness");
+    const bubble = $("rd-slider-bubble");
+    if (s1) s1.classList.remove("dragging");
+    if (s2) s2.classList.remove("dragging");
+    if (bubble) bubble.classList.remove("show");
+  }
+
   function toggleControls(force) {
     state.controlsVisible = typeof force === "boolean" ? force : !state.controlsVisible;
+    if (!state.controlsVisible) resetSliderDragState();
     $("reader-header").classList.toggle("open", state.controlsVisible);
     $("reader-footer").classList.toggle("open", state.controlsVisible && !state.sheetOpen);
   }
 
   function toggleSheet(force, mode) {
     state.sheetOpen = typeof force === "boolean" ? force : !state.sheetOpen;
+    if (!state.sheetOpen) resetSliderDragState();
     if (mode) {
       document.querySelectorAll("#rd-settings-sheet [data-sheet]").forEach((row) => {
         row.classList.toggle("hidden", row.dataset.sheet !== mode);
@@ -608,7 +872,7 @@
       body.querySelectorAll("[data-hid]").forEach((btn) =>
         btn.addEventListener("click", () => {
           const item = notes.find((x) => x.id === btn.dataset.hid);
-          if (item) openHighlightEditor(item);
+          if (item) jumpToHighlight(item);
         })
       );
       return;
@@ -717,7 +981,7 @@
     $("selection-popover").classList.add("hidden");
     state.selectedText = "";
     state.selectedRangeOffsets = null;
-    renderChapter(state.chapterIndex, state.totalPages <= 1 ? 0 : state.pageIndex / state.totalPages);
+    refreshCurrentChapterHighlights();
     toast(note ? "已保存划线与想法" : "已划线");
   }
 
@@ -738,14 +1002,14 @@
       if (target) target.note = $("hl-note-input").value.trim();
       saveHighlights(list);
       window.FolioApp.closeModal();
-      renderChapter(state.chapterIndex, state.totalPages <= 1 ? 0 : state.pageIndex / state.totalPages);
+      refreshCurrentChapterHighlights();
       if (state.drawerOpen) renderDrawer();
       toast("想法已更新");
     };
     $("hl-del-btn").onclick = () => {
       saveHighlights(getHighlights().filter((x) => x.id !== item.id));
       window.FolioApp.closeModal();
-      renderChapter(state.chapterIndex, state.totalPages <= 1 ? 0 : state.pageIndex / state.totalPages);
+      refreshCurrentChapterHighlights();
       if (state.drawerOpen) renderDrawer();
       toast("已删除划线");
     };
@@ -763,11 +1027,53 @@
     $("rd-drawer-backdrop").onclick = () => toggleDrawer(false);
     $("rd-search-go").onclick = runBookSearch;
 
-    $("rd-slider").addEventListener("input", (e) => {
-      if (!state.epub) return;
-      const pct = parseFloat(e.target.value) / 100;
-      const idx = Math.min(state.epub.spine.length - 1, Math.floor(pct * state.epub.spine.length));
-      renderChapter(idx, 0);
+    function calcProgressTarget(sliderVal) {
+      const totalCh = Math.max(1, state.epub ? state.epub.spine.length : 1);
+      const clamped = Math.max(0, Math.min(100, Number(sliderVal) || 0));
+      if (clamped >= 99.95) {
+        return { idx: totalCh - 1, pctInCh: "last", displayPct: 100 };
+      }
+      if (clamped <= 0.05) {
+        return { idx: 0, pctInCh: 0, displayPct: 0 };
+      }
+      const exact = (clamped / 100) * totalCh;
+      const idx = Math.min(totalCh - 1, Math.floor(exact));
+      const pctInCh = Math.max(0, Math.min(0.999, exact - idx));
+      return { idx, pctInCh, displayPct: Math.round(clamped) };
+    }
+
+    function showSliderBubble(val) {
+      const bubble = $("rd-slider-bubble");
+      if (!bubble || !state.epub) return;
+      const target = calcProgressTarget(val);
+      const title = getChapterTitle(target.idx);
+      bubble.textContent = `${title} · ${target.displayPct}%`;
+      bubble.classList.add("show");
+      $("rd-progress-pct").textContent = target.displayPct + "%";
+    }
+
+    function hideSliderBubble() {
+      const bubble = $("rd-slider-bubble");
+      if (bubble) bubble.classList.remove("show");
+    }
+
+    bindTouchSlider($("rd-slider"), {
+      onStart: (val) => {
+        if (!state.epub) return;
+        state.sliderDragging = true;
+        showSliderBubble(val);
+      },
+      onMove: (val) => {
+        if (!state.epub) return;
+        showSliderBubble(val);
+      },
+      onCommit: (val) => {
+        state.sliderDragging = false;
+        hideSliderBubble();
+        if (!state.epub) return;
+        const target = calcProgressTarget(val);
+        renderChapter(target.idx, target.pctInCh);
+      },
     });
 
     document.querySelectorAll(".drawer-tabs button").forEach((b) =>
@@ -778,11 +1084,21 @@
     );
 
     // 排版设置
-    $("rd-brightness").addEventListener("input", (e) => {
-      const s = getSettings();
-      s.brightness = parseInt(e.target.value, 10);
-      saveSettings(s);
-      applySettingsToDom();
+    bindTouchSlider($("rd-brightness"), {
+      onStart: () => {
+        state.brightnessDragging = true;
+      },
+      onMove: (val) => {
+        const b = Math.round(val);
+        $("reader-brightness-mask").style.opacity = String(Math.max(0, (100 - b) / 120));
+      },
+      onCommit: (val) => {
+        state.brightnessDragging = false;
+        const s = getSettings();
+        s.brightness = Math.round(val);
+        saveSettings(s);
+        $("reader-brightness-mask").style.opacity = String(Math.max(0, (100 - s.brightness) / 120));
+      },
     });
     document.querySelectorAll("#rd-theme-dots button").forEach((b) =>
       b.addEventListener("click", () => {
@@ -896,7 +1212,7 @@
     vp.addEventListener("touchend", (e) => {
       if (!state.open || state.drawerOpen || state.sheetOpen || state.closing) return;
       const sel = (window.getSelection()?.toString() || "").trim();
-      if (sel.length > 0) {
+      if (sel.length > 0 || state.touchStartedWithSelection) {
         resetDragStyles();
         return;
       }
@@ -980,27 +1296,76 @@
       }
     });
 
+  function isEditableElement(el) {
+    if (!el || el.nodeType !== 1) return false;
+    const tag = el.tagName;
+    if (tag === "TEXTAREA") return true;
+    if (tag === "INPUT") {
+      const t = (el.type || "").toLowerCase();
+      return t !== "range" && t !== "checkbox" && t !== "radio" && t !== "button" && t !== "submit";
+    }
+    return !!el.isContentEditable;
+  }
+
+  function isRangeInsideArticle(range, article) {
+    if (!range || !article) return false;
+    const startNode = range.startContainer;
+    const endNode = range.endContainer;
+    return article.contains(startNode) && article.contains(endNode);
+  }
+
+  function pickVisibleSelectionRect(range) {
+    const rects = Array.from(range.getClientRects ? range.getClientRects() : []).filter(
+      (r) => r.width > 0.5 && r.height > 0.5
+    );
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    const visible = rects.filter((r) => r.right > 0 && r.left < vw && r.bottom > 0 && r.top < vh);
+    if (visible.length) {
+      let left = Infinity;
+      let right = -Infinity;
+      let top = Infinity;
+      let bottom = -Infinity;
+      visible.forEach((r) => {
+        if (r.left < left) left = r.left;
+        if (r.right > right) right = r.right;
+        if (r.top < top) top = r.top;
+        if (r.bottom > bottom) bottom = r.bottom;
+      });
+      return { left, right, top, bottom, width: right - left, height: bottom - top };
+    }
+    return range.getBoundingClientRect();
+  }
+
   function syncSelectionPopover() {
-    if (!state.open) return;
+    if (!state.open || state.drawerOpen) {
+      $("selection-popover").classList.add("hidden");
+      return;
+    }
     const sel = window.getSelection();
     const text = (sel ? sel.toString() : "").trim();
     const pop = $("selection-popover");
+    const article = $("reader-article");
     if (text.length >= 1 && sel.rangeCount > 0) {
+      const range = sel.getRangeAt(0);
+      if (!isRangeInsideArticle(range, article)) {
+        pop.classList.add("hidden");
+        return;
+      }
       clearTimeout(syncSelectionPopover._hideTimer);
       state.hadSelection = true;
       state.selectedText = text;
-      const range = sel.getRangeAt(0);
-      const offsets = getRangeOffsets($("reader-article"), range);
+      const offsets = getRangeOffsets(article, range);
       if (offsets) state.selectedRangeOffsets = offsets;
-      const rect = range.getBoundingClientRect();
-      if (rect.width === 0 && rect.height === 0) return;
+      const rect = pickVisibleSelectionRect(range);
+      if (!rect || (rect.width === 0 && rect.height === 0)) return;
       pop.classList.remove("hidden");
       const popW = pop.offsetWidth || 240;
       const popH = pop.offsetHeight || 40;
       const centerX = Math.max(popW / 2 + 12, Math.min(window.innerWidth - popW / 2 - 12, rect.left + rect.width / 2));
-      let topY = rect.top - popH - 12;
-      if (topY < 38) topY = rect.bottom + 12;
-      topY = Math.min(window.innerHeight - popH - 20, topY);
+      let topY = rect.top - popH - 14;
+      if (topY < 42) topY = rect.bottom + 14;
+      topY = Math.max(42, Math.min(window.innerHeight - popH - 24, topY));
       pop.style.left = Math.round(centerX) + "px";
       pop.style.top = Math.round(topY) + "px";
     } else {
@@ -1012,20 +1377,68 @@
       syncSelectionPopover._hideTimer = setTimeout(() => {
         const cur = (window.getSelection()?.toString() || "").trim();
         if (cur.length < 1) pop.classList.add("hidden");
-      }, 120);
+      }, 160);
     }
   }
 
-    // 选字划线监听（长按选中 1 个字即弹出）
-    document.addEventListener("selectionchange", syncSelectionPopover);
-    vp.addEventListener("contextmenu", () => {
-      setTimeout(syncSelectionPopover, 40);
+    let selSyncRaf = 0;
+    function scheduleSyncSelectionPopover() {
+      if (selSyncRaf) return;
+      selSyncRaf = requestAnimationFrame(() => {
+        selSyncRaf = 0;
+        syncSelectionPopover();
+      });
+    }
+
+    // 选字划线监听（长按选中 1 个字即弹出，rAF 合并高频事件防止拖动水滴卡顿）
+    document.addEventListener("selectionchange", scheduleSyncSelectionPopover);
+    vp.addEventListener("contextmenu", (e) => {
+      if (!state.open) return;
+      e.preventDefault();
+      setTimeout(scheduleSyncSelectionPopover, 40);
     });
 
+    // 同步输入框聚焦状态给原生层：阅读正文屏蔽系统选字菜单，输入框放行系统粘贴/复制
+    document.addEventListener("focusin", (e) => {
+      setWebInputFocused(isEditableElement(e.target));
+    });
+    document.addEventListener("focusout", () => {
+      setTimeout(() => {
+        setWebInputFocused(isEditableElement(document.activeElement));
+      }, 0);
+    });
+
+    // 阻止按下自定义选字气泡时清空正文选区导致点击失灵（iOS/Android 关键修复）
+    const selPop = $("selection-popover");
+    const swallowPopDown = (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+    };
+    selPop.addEventListener("mousedown", swallowPopDown);
+    selPop.addEventListener("touchstart", swallowPopDown, { passive: false });
+
+    const bindPopAction = (btn, fn) => {
+      if (!btn) return;
+      let handledByTouch = false;
+      btn.addEventListener("touchend", (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        handledByTouch = true;
+        fn();
+        setTimeout(() => { handledByTouch = false; }, 350);
+      }, { passive: false });
+      btn.addEventListener("click", (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        if (handledByTouch) return;
+        fn();
+      });
+    };
+
     document.querySelectorAll("#selection-popover [data-hl]").forEach((b) =>
-      b.addEventListener("click", () => addHighlight(b.dataset.hl, ""))
+      bindPopAction(b, () => addHighlight(b.dataset.hl, ""))
     );
-    $("pop-note").onclick = () => {
+    bindPopAction($("pop-note"), () => {
       const txt = state.selectedText;
       if (!txt) return;
       $("selection-popover").classList.add("hidden");
@@ -1042,12 +1455,12 @@
         addHighlight("yellow", note);
         window.FolioApp.closeModal();
       };
-    };
-    $("pop-copy").onclick = () => {
+    });
+    bindPopAction($("pop-copy"), () => {
       if (state.selectedText) window.FolioStore.shareText(state.selectedText);
       $("selection-popover").classList.add("hidden");
       window.getSelection()?.removeAllRanges();
-    };
+    });
 
     window.addEventListener("resize", () => {
       if (state.open && getSettings().pageMode === "paged") layoutPaged();

@@ -13,8 +13,10 @@
 
 import argparse
 import os
+import plistlib
 import stat
 import sys
+import time
 import zipfile
 from pathlib import Path
 
@@ -24,7 +26,7 @@ DEFAULT_BASE = ROOT / "dist" / "Folio-ios-base.ipa"
 DEFAULT_OUT = ROOT / "dist" / "Folio-1.0.0-unsigned.ipa"
 
 
-def patch_ipa(base_ipa: Path, web_dir: Path, out_ipa: Path) -> None:
+def patch_ipa(base_ipa: Path, web_dir: Path, out_ipa: Path, build_version: str = "") -> None:
     if not base_ipa.exists():
         raise FileNotFoundError(f"未找到基础 IPA 底包：{base_ipa}\n可先运行：gh release download ios-latest --repo mkr377/Folio --dir dist")
     if not (web_dir / "index.html").exists():
@@ -36,6 +38,7 @@ def patch_ipa(base_ipa: Path, web_dir: Path, out_ipa: Path) -> None:
     app_prefix = None
     preserved_count = 0
     web_count = 0
+    new_build = (build_version or "").strip() or time.strftime("%Y%m%d%H%M")
 
     with zipfile.ZipFile(base_ipa, "r") as zin:
         for info in zin.infolist():
@@ -48,9 +51,10 @@ def patch_ipa(base_ipa: Path, web_dir: Path, out_ipa: Path) -> None:
 
         web_prefix = app_prefix + "web/"
         sig_prefix = app_prefix + "_CodeSignature/"
+        info_plist_name = app_prefix + "Info.plist"
 
         with zipfile.ZipFile(tmp_out, "w", compression=zipfile.ZIP_DEFLATED) as zout:
-            # 1. 原样保留原生二进制、Info.plist、Assets.car、权限位（尤其是 Payload/Folio.app/Folio 的 +x）
+            # 1. 原样保留原生二进制、Assets.car、权限位（尤其是 Payload/Folio.app/Folio 的 +x），并递增 Info.plist 的 CFBundleVersion 刷新 iOS 图标缓存
             for info in zin.infolist():
                 name = info.filename
                 if name.startswith(web_prefix) or name == web_prefix.rstrip("/"):
@@ -58,6 +62,11 @@ def patch_ipa(base_ipa: Path, web_dir: Path, out_ipa: Path) -> None:
                 if name.startswith(sig_prefix) or name == sig_prefix.rstrip("/"):
                     continue
                 data = zin.read(name)
+                if name == info_plist_name and new_build:
+                    pl = plistlib.loads(data)
+                    pl["CFBundleVersion"] = new_build
+                    fmt = plistlib.FMT_BINARY if data.startswith(b"bplist") else plistlib.FMT_XML
+                    data = plistlib.dumps(pl, fmt=fmt)
                 new_info = zipfile.ZipInfo(filename=name, date_time=info.date_time)
                 new_info.compress_type = info.compress_type
                 new_info.create_system = info.create_system
@@ -80,7 +89,7 @@ def patch_ipa(base_ipa: Path, web_dir: Path, out_ipa: Path) -> None:
                     web_count += 1
 
     os.replace(tmp_out, out_ipa)
-    print(f"OK: {out_ipa} ({out_ipa.stat().st_size / 1024:.1f} KB)")
+    print(f"OK: {out_ipa} ({out_ipa.stat().st_size / 1024:.1f} KB) | CFBundleVersion={new_build}")
     print(f"    保留原生条目: {preserved_count} 个 | 写入最新前端资源: {web_count} 个")
 
 
@@ -89,8 +98,9 @@ def main() -> int:
     parser.add_argument("--base", type=Path, default=DEFAULT_BASE, help="GitHub 编译产出的基础 IPA 路径")
     parser.add_argument("--web", type=Path, default=WEB_DIR, help="本地前端目录（默认 assets/web）")
     parser.add_argument("--out", type=Path, default=DEFAULT_OUT, help="输出的新 IPA 路径")
+    parser.add_argument("--build", type=str, default="", help="指定 CFBundleVersion（默认按当前时间递增）")
     args = parser.parse_args()
-    patch_ipa(args.base, args.web, args.out)
+    patch_ipa(args.base, args.web, args.out, args.build)
     return 0
 
 

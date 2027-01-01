@@ -1713,9 +1713,14 @@
           toast("该书已不在书架中");
           return;
         }
-        closeModal();
-        const openOpts = typeof item.chapterIndex === "number" ? { chapterIndex: item.chapterIndex } : undefined;
+        const openOpts = {
+          chapterIndex: typeof item.chapterIndex === "number" ? item.chapterIndex : 0,
+          highlightId: item.id,
+          highlightText: item.text || "",
+          closeModalAfterCover: true,
+        };
         if (book.status === "cloud" || (!book.isSample && !book.url && book.cloudPath)) {
+          closeModal();
           downloadCloudBookAndOpen(book, openOpts);
         } else {
           window.FolioReader.openBook(book, openOpts);
@@ -1787,7 +1792,10 @@
 
   function closeModal() {
     $("modal-backdrop").classList.add("hidden");
-    $("modal-sheet").classList.add("hidden");
+    const sheet = $("modal-sheet");
+    sheet.classList.add("hidden");
+    const body = $("modal-body");
+    if (body) body.innerHTML = "";
   }
 
   function switchTab(tabName) {

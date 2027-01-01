@@ -1,5 +1,6 @@
 import UIKit
 import WebKit
+import ObjectiveC
 import UniformTypeIdentifiers
 import AVFoundation
 import MediaPlayer
@@ -115,7 +116,9 @@ private final class WeakScriptMessageHandler: NSObject, WKScriptMessageHandler {
 
 private final class FolioWebView: WKWebView {
     var lockTopSafeArea = false
+    var suppressSystemEditMenu = false
     private(set) var stableTopInset: CGFloat = 0
+    private static var editMenuHooksInstalled = false
 
     override var safeAreaInsets: UIEdgeInsets {
         let base = super.safeAreaInsets
@@ -132,6 +135,90 @@ private final class FolioWebView: WKWebView {
         }
         return base
     }
+
+    override func canPerformAction(_ action: Selector, withSender sender: Any?) -> Bool {
+        if suppressSystemEditMenu {
+            return false
+        }
+        return super.canPerformAction(action, withSender: sender)
+    }
+
+    override func buildMenu(with builder: UIMenuBuilder) {
+        super.buildMenu(with: builder)
+        guard suppressSystemEditMenu, builder.system == .context else { return }
+        if #available(iOS 16.0, *) {
+            builder.remove(menu: .standardEdit)
+            builder.remove(menu: .lookup)
+            builder.remove(menu: .share)
+            builder.remove(menu: .replace)
+            builder.remove(menu: .format)
+            builder.remove(menu: .text)
+            builder.remove(menu: .textStyle)
+            builder.remove(menu: .speech)
+        }
+        if #available(iOS 17.0, *) {
+            builder.remove(menu: .autoFill)
+        }
+    }
+
+    static func isSuppressedHost(for view: UIView) -> Bool {
+        var cur: UIView? = view
+        var depth = 0
+        while let v = cur, depth < 8 {
+            if let fwv = v as? FolioWebView {
+                return fwv.suppressSystemEditMenu
+            }
+            cur = v.superview
+            depth += 1
+        }
+        return false
+    }
+
+    static func installEditMenuSuppressionIfNeeded(for webView: FolioWebView) {
+        guard !editMenuHooksInstalled else { return }
+        var contentClass: AnyClass?
+        for sub in webView.scrollView.subviews {
+            let name = NSStringFromClass(type(of: sub))
+            if name.contains("WKContent") {
+                contentClass = type(of: sub)
+                break
+            }
+        }
+        guard let cls = contentClass else { return }
+        editMenuHooksInstalled = true
+
+        // 1. 拦截 WKContentView.canPerformAction:withSender:（覆盖 iOS 15~26，保留选字蓝色拖柄，屏蔽系统弹出项）
+        let canPerformSel = #selector(UIResponder.canPerformAction(_:withSender:))
+        if let m = class_getInstanceMethod(cls, canPerformSel) {
+            typealias OrigFn = @convention(c) (AnyObject, Selector, Selector, Any?) -> Bool
+            let origIMP = method_getImplementation(m)
+            let origFn = unsafeBitCast(origIMP, to: OrigFn.self)
+            let block: @convention(block) (AnyObject, Selector, Any?) -> Bool = { obj, action, sender in
+                if let v = obj as? UIView, FolioWebView.isSuppressedHost(for: v) {
+                    return false
+                }
+                return origFn(obj, canPerformSel, action, sender)
+            }
+            method_setImplementation(m, imp_implementationWithBlock(block))
+        }
+
+        // 2. 拦截 iOS 16+ UIEditMenuInteractionDelegate 菜单生成（彻底阻止系统拷贝/查询/翻译/共享/朗读/写作工具黑条弹出）
+        if #available(iOS 16.0, *) {
+            let editMenuSel = NSSelectorFromString("editMenuInteraction:menuForConfiguration:suggestedActions:")
+            if let m = class_getInstanceMethod(cls, editMenuSel) {
+                typealias OrigMenuFn = @convention(c) (AnyObject, Selector, AnyObject, AnyObject, AnyObject) -> AnyObject?
+                let origIMP = method_getImplementation(m)
+                let origFn = unsafeBitCast(origIMP, to: OrigMenuFn.self)
+                let block: @convention(block) (AnyObject, AnyObject, AnyObject, AnyObject) -> AnyObject? = { obj, interaction, config, suggested in
+                    if let v = obj as? UIView, FolioWebView.isSuppressedHost(for: v) {
+                        return nil
+                    }
+                    return origFn(obj, editMenuSel, interaction, config, suggested)
+                }
+                method_setImplementation(m, imp_implementationWithBlock(block))
+            }
+        }
+    }
 }
 
 final class FolioViewController: UIViewController, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler, UIDocumentPickerDelegate, UIScrollViewDelegate {
@@ -142,6 +229,7 @@ final class FolioViewController: UIViewController, WKNavigationDelegate, WKUIDel
     private var statusBarHidden = false
     private var volumePagingEnabled = true
     private var isReadingImmersive = false
+    private var isWebInputFocused = false
     private var isResettingWebScroll = false
     private var stableTopSafeArea: CGFloat = 0
     private var volumeInterceptor: FolioVolumeKeyInterceptor?
@@ -181,7 +269,43 @@ final class FolioViewController: UIViewController, WKNavigationDelegate, WKUIDel
         }
         NotificationCenter.default.addObserver(self, selector: #selector(onAppWillResignActive), name: UIApplication.willResignActiveNotification, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(onAppDidBecomeActive), name: UIApplication.didBecomeActiveNotification, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(onSystemMenuWillShow), name: Notification.Name("UIMenuControllerWillShowMenuNotification"), object: nil)
         loadApp()
+    }
+
+    private func updateEditMenuSuppressionState() {
+        let suppress = isReadingImmersive && !isWebInputFocused
+        webView?.suppressSystemEditMenu = suppress
+        if suppress, let fwv = webView {
+            FolioWebView.installEditMenuSuppressionIfNeeded(for: fwv)
+        }
+    }
+
+    @objc private func onSystemMenuWillShow() {
+        guard isReadingImmersive && !isWebInputFocused else { return }
+        if #available(iOS 16.0, *) {
+            // iOS 16+ 由 WKContentView 的 UIEditMenuInteraction 钩子直接拦截
+        } else {
+            UIMenuController.shared.hideMenu()
+        }
+    }
+
+    override func buildMenu(with builder: UIMenuBuilder) {
+        super.buildMenu(with: builder)
+        guard isReadingImmersive && !isWebInputFocused, builder.system == .context else { return }
+        if #available(iOS 16.0, *) {
+            builder.remove(menu: .standardEdit)
+            builder.remove(menu: .lookup)
+            builder.remove(menu: .share)
+            builder.remove(menu: .replace)
+            builder.remove(menu: .format)
+            builder.remove(menu: .text)
+            builder.remove(menu: .textStyle)
+            builder.remove(menu: .speech)
+        }
+        if #available(iOS 17.0, *) {
+            builder.remove(menu: .autoFill)
+        }
     }
 
     private func updateVolumePagingState() {
@@ -281,6 +405,9 @@ final class FolioViewController: UIViewController, WKNavigationDelegate, WKUIDel
         wv.scrollView.contentInset = .zero
         wv.scrollView.scrollIndicatorInsets = .zero
         wv.scrollView.bounces = false
+        wv.scrollView.isScrollEnabled = false
+        wv.scrollView.delaysContentTouches = false
+        wv.scrollView.canCancelContentTouches = false
         wv.scrollView.delegate = self
         wv.navigationDelegate = self
         wv.uiDelegate = self
@@ -294,6 +421,7 @@ final class FolioViewController: UIViewController, WKNavigationDelegate, WKUIDel
         ])
 
         self.webView = wv
+        FolioWebView.installEditMenuSuppressionIfNeeded(for: wv)
     }
 
     private func buildBridgeBootstrapScript() -> String {
@@ -357,6 +485,7 @@ final class FolioViewController: UIViewController, WKNavigationDelegate, WKUIDel
               });
             },
             setImmersive: function(enabled) { post('setImmersive', { enabled: !!enabled }); },
+            setWebInputFocused: function(focused) { post('setWebInputFocused', { focused: !!focused }); },
             setVolumePaging: function(enabled) { post('setVolumePaging', { enabled: !!enabled }); },
             openExternalUrl: function(url) { post('openExternalUrl', { url: String(url || '') }); },
             startBaiduOAuth: function(authUrl) { post('startBaiduOAuth', { authUrl: String(authUrl || '') }); },
@@ -656,6 +785,9 @@ final class FolioViewController: UIViewController, WKNavigationDelegate, WKUIDel
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         pageReady = true
+        if let fwv = self.webView {
+            FolioWebView.installEditMenuSuppressionIfNeeded(for: fwv)
+        }
         if !pendingIncomingURLs.isEmpty {
             let queued = pendingIncomingURLs
             pendingIncomingURLs.removeAll()
@@ -712,6 +844,7 @@ final class FolioViewController: UIViewController, WKNavigationDelegate, WKUIDel
         case "setImmersive":
             let enabled = boolVal("enabled")
             isReadingImmersive = enabled
+            if !enabled { isWebInputFocused = false }
             let lockedTop = max(stableTopSafeArea, webView?.stableTopInset ?? 0, view.safeAreaInsets.top)
             if !enabled && lockedTop > 0 {
                 stableTopSafeArea = lockedTop
@@ -748,6 +881,11 @@ final class FolioViewController: UIViewController, WKNavigationDelegate, WKUIDel
                 }
             }
             updateVolumePagingState()
+            updateEditMenuSuppressionState()
+
+        case "setWebInputFocused":
+            isWebInputFocused = boolVal("focused")
+            updateEditMenuSuppressionState()
 
         case "setVolumePaging":
             volumePagingEnabled = boolVal("enabled")

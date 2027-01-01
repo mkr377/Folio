@@ -903,7 +903,19 @@ public class MainActivity extends Activity {
     private File storeDir;
     private ExecutorService executor;
     private volatile boolean volumePagingEnabled = true;
+    private volatile boolean readingImmersive = false;
+    private volatile boolean webInputFocused = false;
     private volatile String pendingImportTargetBookId = "";
+
+    private boolean shouldSuppressSelectionMenu() {
+        return readingImmersive && !webInputFocused;
+    }
+
+    private void syncSelectionMenuSuppression() {
+        if (webView instanceof FolioWebView) {
+            ((FolioWebView) webView).suppressSelectionMenu = shouldSuppressSelectionMenu();
+        }
+    }
 
     @SuppressLint({"SetJavaScriptEnabled", "AddJavascriptInterface"})
     @Override
@@ -2638,24 +2650,31 @@ public class MainActivity extends Activity {
     }
 
     private static class FolioWebView extends WebView {
+        volatile boolean suppressSelectionMenu = false;
+
         public FolioWebView(Context ctx) {
             super(ctx);
         }
 
         private ActionMode.Callback wrapCallback(final ActionMode.Callback orig) {
+            if (!suppressSelectionMenu || orig == null) {
+                return orig;
+            }
             if (Build.VERSION.SDK_INT >= 23 && orig instanceof ActionMode.Callback2) {
                 final ActionMode.Callback2 orig2 = (ActionMode.Callback2) orig;
                 return new ActionMode.Callback2() {
                     @Override
                     public boolean onCreateActionMode(ActionMode mode, Menu menu) {
-                        menu.clear();
-                        return true;
+                        boolean res = orig2.onCreateActionMode(mode, menu);
+                        if (menu != null) menu.clear();
+                        return res;
                     }
 
                     @Override
                     public boolean onPrepareActionMode(ActionMode mode, Menu menu) {
-                        menu.clear();
-                        return true;
+                        boolean res = orig2.onPrepareActionMode(mode, menu);
+                        if (menu != null) menu.clear();
+                        return res;
                     }
 
                     @Override
@@ -2670,21 +2689,26 @@ public class MainActivity extends Activity {
 
                     @Override
                     public void onGetContentRect(ActionMode mode, View view, Rect outRect) {
-                        orig2.onGetContentRect(mode, view, outRect);
+                        // 将系统 FloatingToolbar 锚点移至屏外，避免国产 ROM 异步注入 AI/翻译菜单或空浮条闪现（不影响蓝色选区拖柄）
+                        if (outRect != null) {
+                            outRect.set(-10000, -10000, -10000, -10000);
+                        }
                     }
                 };
             }
             return new ActionMode.Callback() {
                 @Override
                 public boolean onCreateActionMode(ActionMode mode, Menu menu) {
-                    menu.clear();
-                    return true;
+                    boolean res = orig.onCreateActionMode(mode, menu);
+                    if (menu != null) menu.clear();
+                    return res;
                 }
 
                 @Override
                 public boolean onPrepareActionMode(ActionMode mode, Menu menu) {
-                    menu.clear();
-                    return true;
+                    boolean res = orig.onPrepareActionMode(mode, menu);
+                    if (menu != null) menu.clear();
+                    return res;
                 }
 
                 @Override
@@ -2694,7 +2718,7 @@ public class MainActivity extends Activity {
 
                 @Override
                 public void onDestroyActionMode(ActionMode mode) {
-                    if (orig != null) orig.onDestroyActionMode(mode);
+                    orig.onDestroyActionMode(mode);
                 }
             };
         }
@@ -2711,10 +2735,17 @@ public class MainActivity extends Activity {
     }
 
     @Override
-    public void onActionModeStarted(ActionMode mode) {
-        // 清空系统默认文字选择菜单项，但保留 ActionMode 防止选区被撤销
-        if (mode != null && mode.getMenu() != null) {
+    public void onActionModeStarted(final ActionMode mode) {
+        // 阅读正文选字时清空系统默认菜单项（含异步 TextClassifier 兜底），但保留 ActionMode 与选区拖柄；输入框聚焦时放行系统粘贴/复制
+        if (shouldSuppressSelectionMenu() && mode != null && mode.getMenu() != null) {
             mode.getMenu().clear();
+            if (webView != null) {
+                webView.post(() -> {
+                    if (shouldSuppressSelectionMenu() && mode.getMenu() != null) {
+                        mode.getMenu().clear();
+                    }
+                });
+            }
         }
         super.onActionModeStarted(mode);
     }
@@ -2847,7 +2878,10 @@ public class MainActivity extends Activity {
 
         @JavascriptInterface
         public void setImmersive(final boolean enabled) {
+            readingImmersive = enabled;
+            if (!enabled) webInputFocused = false;
             runOnUiThread(() -> {
+                syncSelectionMenuSuppression();
                 Window w = getWindow();
                 if (Build.VERSION.SDK_INT >= 30) {
                     WindowInsetsController ctrl = w.getInsetsController();
@@ -2872,6 +2906,12 @@ public class MainActivity extends Activity {
                     decor.setSystemUiVisibility(flags);
                 }
             });
+        }
+
+        @JavascriptInterface
+        public void setWebInputFocused(final boolean focused) {
+            webInputFocused = focused;
+            runOnUiThread(MainActivity.this::syncSelectionMenuSuppression);
         }
 
         @JavascriptInterface
